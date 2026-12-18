@@ -113,12 +113,13 @@ describe('native JXL probe (faked support)', () => {
 
 describe('Settings view greying-out', () => {
   function makeView() {
-    const pool: any = { setNativeJxlEnabled: () => {} };
+    const pool: any = { setNativeJxlEnabled: () => {}, setEncoder64Allowed: () => Promise.resolve(), probeEncoder64: () => Promise.resolve(true) };
     const view = new SettingsView({
       worker: pool,
       isActive: () => true,
       onBack: () => {},
       onWebGpuChanged: () => {},
+      onEncoder64Changed: () => {},
     });
     document.body.append(view.root);
     view.refresh();
@@ -126,7 +127,7 @@ describe('Settings view greying-out', () => {
   }
 
   it('checkboxes enabled when features are available', () => {
-    setFeatureAvailability({ webgpu: true, nativeDecode: true });
+    setFeatureAvailability({ webgpu: true, nativeDecode: true, memory64: true });
     const view = makeView();
     const gpu = document.querySelector('#set-webgpu') as HTMLInputElement;
     const bdec = document.querySelector('#set-browserdecode') as HTMLInputElement;
@@ -137,7 +138,7 @@ describe('Settings view greying-out', () => {
   });
 
   it('checkboxes greyed out + hinted when features are NOT available (faked)', () => {
-    setFeatureAvailability({ webgpu: false, nativeDecode: false });
+    setFeatureAvailability({ webgpu: false, nativeDecode: false, memory64: false });
     const view = makeView();
     const gpu = document.querySelector('#set-webgpu') as HTMLInputElement;
     const bdec = document.querySelector('#set-browserdecode') as HTMLInputElement;
@@ -150,6 +151,6 @@ describe('Settings view greying-out', () => {
 
   it('availability defaults to "available" before the startup probe resolves', () => {
     setFeatureAvailability(null as any);
-    expect(getFeatureAvailability()).toEqual({ webgpu: true, nativeDecode: true });
+    expect(getFeatureAvailability()).toEqual({ webgpu: true, nativeDecode: true, memory64: true });
   });
 });

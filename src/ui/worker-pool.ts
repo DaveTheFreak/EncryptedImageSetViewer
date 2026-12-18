@@ -8,6 +8,7 @@
  * handler from the registry), routed to the least-busy compute worker.
  */
 import { WorkerClient, type ImportResult, type OpenResult, type ImageResult, type BufferResult, type StoredEntryResult } from './worker-client.js';
+import { perfLog } from './perflog.js';
 import type { JxlEncodeOptions } from '../core/jxl.js';
 import type { PackageImageInput } from '../core/package.js';
 
@@ -193,13 +194,21 @@ export class WorkerPool {
     return { name, buffer: png.buffer };
   }
 
-  encodeSource(fileName: string, raw: ArrayBuffer, options: JxlEncodeOptions): Promise<{ buffer: ArrayBuffer; downscaledTo?: { width: number; height: number }; effort?: number; lossy?: boolean }> {
+  encodeSource(fileName: string, raw: ArrayBuffer, options: JxlEncodeOptions): Promise<{ buffer: ArrayBuffer; downscaledTo?: { width: number; height: number }; effort?: number; lossy?: boolean; encoder64?: boolean }> {
     // Reset the encoder module on the worker afterwards: WASM memory never
     // shrinks, so without this repeated encodes accumulate until the module
     // aborts on the 2 GB cap and later images get needlessly downscaled.
     return this.withCompute(async (w) => {
       try {
-        return await w.encodeSource(fileName, raw, options);
+        const res = await w.encodeSource(fileName, raw, options);
+        perfLog('encode-source', {
+          encoder64: res.encoder64 ? 1 : 0,
+          effort: res.effort ?? 0,
+          lossy: res.lossy ? 1 : 0,
+          downscaled: res.downscaledTo ? 1 : 0,
+          outKB: Math.round(res.buffer.byteLength / 1024),
+        });
+        return res;
       } finally {
         void w.resetEncoder().catch(() => undefined);
       }
@@ -208,6 +217,23 @@ export class WorkerPool {
 
   encodeThumbnail(fileName: string, raw: ArrayBuffer): Promise<{ buffer: ArrayBuffer }> {
     return this.withCompute((w) => w.encodeThumbnail(fileName, raw));
+  }
+
+  /** Probe every worker for 64-bit (memory64) encoder support; true only if ALL can. */
+  async probeEncoder64(): Promise<boolean> {
+    const results = await Promise.all([
+      this.store.probeEncoder64(),
+      ...this.compute.map((w) => w.probeEncoder64()),
+    ]);
+    return results.every((r) => r.available);
+  }
+
+  /** Broadcast the force-disable-64 setting to every worker. */
+  setEncoder64Allowed(allowed: boolean): Promise<void> {
+    return Promise.all([
+      this.store.setEncoder64Allowed(allowed),
+      ...this.compute.map((w) => w.setEncoder64Allowed(allowed)),
+    ]).then(() => undefined);
   }
 
   /** Broadcast the Settings "browser decode" toggle to every worker. */

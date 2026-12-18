@@ -1,5 +1,5 @@
-JXL Encrypted Image Set Viewer
-==============================
+Encrypted Image Set Viewer
+==========================
 
 How to run:
   1. Double-click Start.bat

@@ -20,10 +20,11 @@ describe('size estimator', () => {
     expect(estimateEntryBytes(items[0], 'store', false, 10)).toBe(1_000_000); // quality irrelevant in store mode
   });
 
-  it('lossless JXL: photo ratio ~0.30 of raw, graphics ~0.12, 5120 long-edge cap applied', () => {
-    // 8000x6000 photo (48 MP) capped to 5120x3840 = 19.66 MP -> raw 78.6 MB -> ~23.6 MB
+  it('lossless JXL: photo ratio ~0.30 of raw, graphics ~0.12, 20 MP encode budget applied', () => {
+    // 8000x6000 photo (48 MP) capped to 20 MP -> raw ~80 MB -> ~24 MB
     const photo = estimateEntryBytes({ fileSize: 20_000_000, width: 8000, height: 6000, photo: true }, 'jxl', true, 100);
-    const raw = 5120 * 3840 * 4;
+    const scale = Math.sqrt(20_000_000 / (8000 * 6000));
+    const raw = Math.floor(8000 * scale) * Math.floor(6000 * scale) * 4;
     expect(photo).toBeCloseTo(raw * 0.30, -3);
     // small graphics image is not upscaled by the cap
     const gfx = estimateEntryBytes({ fileSize: 1000, width: 100, height: 100, photo: false }, 'jxl', true, 100);

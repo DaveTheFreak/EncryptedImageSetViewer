@@ -5,12 +5,22 @@ import {
   formatForCodec,
   formatForFileName,
   codecFromFileName,
+  extensionForCodec,
   acceptedExtensions,
   acceptedFormatsHint,
   isPhotoFileName,
 } from '../src/core/formats.js';
 
 describe('format registry', () => {
+  it('extensionForCodec maps stored codecs to their canonical extension', () => {
+    expect(extensionForCodec('jxl')).toBe('.jxl');
+    expect(extensionForCodec('png')).toBe('.png');
+    expect(extensionForCodec('jpeg')).toBe('.jpg');
+    expect(extensionForCodec('heic')).toBe('.heic');
+    expect(extensionForCodec('avif')).toBe('.avif');
+    expect(extensionForCodec('other')).toBeNull(); // keep original name
+  });
+
   it('officially supported decode formats are exactly JXL, HEIC, AVIF, JPEG, PNG', () => {
     const accepted = FORMATS.filter((f) => f.accepted).map((f) => f.codec).sort();
     expect(accepted).toEqual(['avif', 'heic', 'jpeg', 'jxl', 'png']);

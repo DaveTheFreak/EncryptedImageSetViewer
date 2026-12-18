@@ -165,3 +165,29 @@ export function toast(message: string, ms = 2000): void {
   window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => el!.classList.add('hidden'), ms);
 }
+
+/** Blocking error pop-up (modal with a single OK button). */
+export function showError(message: string): void {
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  const box = document.createElement('div');
+  box.className = 'modal-box';
+  const title = document.createElement('div');
+  title.className = 'modal-title';
+  title.textContent = 'Error';
+  const msg = document.createElement('div');
+  msg.className = 'modal-error';
+  msg.style.whiteSpace = 'pre-wrap';
+  msg.textContent = message;
+  const buttons = document.createElement('div');
+  buttons.className = 'modal-buttons';
+  const ok = document.createElement('button');
+  ok.className = 'btn primary';
+  ok.textContent = 'OK';
+  ok.addEventListener('click', () => overlay.remove());
+  buttons.append(ok);
+  box.append(title, msg, buttons);
+  overlay.append(box);
+  document.body.append(overlay);
+  ok.focus();
+}

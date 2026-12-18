@@ -72,7 +72,7 @@ export class MainView {
 
 
   /** Post-effect toggles: fx1 = CA (on), fx2 = vignette (off), fx3 = de-banding (on). */
-  private fx: RenderEffects = { chromaticAberration: true, vignette: false, deband: true };
+  private fx: RenderEffects = { chromaticAberration: false, vignette: false, deband: false };
   private fxCaBtn: HTMLButtonElement;
   private fxVigBtn: HTMLButtonElement;
   private fxDbBtn: HTMLButtonElement;
@@ -109,7 +109,7 @@ export class MainView {
             <button class="menu-item" data-act="settings">Settings</button>
           </div>
         </div>
-        <div class="topbar-title">JXL Encrypted Image Set Viewer</div>
+        <div class="topbar-title">Encrypted Image Set Viewer</div>
       </header>
       <div class="main-body">
         <aside id="file-overview">
@@ -1223,7 +1223,7 @@ export class MainView {
     // update the HUD immediately so it reflects the target image even while
     // its decode is still running (previously the old name/counter stayed up
     // for the whole decode)
-    this.nameEl.textContent = pkg.names[index] ?? pkg.fileName;
+    this.nameEl.textContent = pkg.fileNames?.[index] ?? pkg.names[index] ?? pkg.fileName;
     this.counterEl.textContent = `${index + 1} / ${pkg.count}`;
     // switching images forgets unsaved fx setting changes: revert to the
     // persisted savegame values (in-memory snapshot — no storage I/O on the

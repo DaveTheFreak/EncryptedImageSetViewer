@@ -6,7 +6,7 @@
  */
 import type { WorkerPool } from './worker-pool.js';
 import { promptPasswordTwice, promptText, toast } from './password-dialog.js';
-import { pickEffortForTimeBudget, ENCODE_TIME_BUDGET_SEC } from '../core/jxl.js';
+import { pickEffortForTimeBudget, ENCODE_TIME_BUDGET_SEC, MAX_ENCODE_PIXELS, has64BitEncoder, encodeScaleForPixels } from '../core/jxl.js';
 import { imageDimensionsFromBytes } from '../core/imagedims.js';
 import { codecFromFileName, type EntryCodec } from '../core/package.js';
 import { acceptedFormatsHint, formatForFileName } from '../core/formats.js';
@@ -81,6 +81,8 @@ export class EncryptView {
   private qualitySlider: HTMLInputElement;
   private qualityVal: HTMLSpanElement;
   private estEl: HTMLDivElement;
+  private warnEl: HTMLDivElement;
+  private errEl: HTMLDivElement;
   private statusEl: HTMLDivElement;
   private busy = false;
   private cancelRequested = false;
@@ -102,7 +104,7 @@ export class EncryptView {
       <div class="encrypt-body">
         <p class="hint info-text" id="encrypt-info"></p>
         <div id="drop-zone" tabindex="0">
-          <p>Drop images here or click to pick</p>
+          <p>Drop images here or click to pick — one file type per set when saving in place (mix with "Convert to JPEG XL")</p>
           <p class="hint">Supported: ${ACCEPTED_HINT} — stored as-is or converted to JPEG XL</p>
           <input id="encrypt-file-input" type="file" multiple accept=".png,.jpg,.jpeg,.avif,.heic,.heif,.jxl" class="hidden" />
         </div>
@@ -116,8 +118,8 @@ export class EncryptView {
         <div class="settings" id="encrypt-options">
           <label class="setting" for="enc-mode">Mode
             <select id="enc-mode" class="btn small">
-              <option value="store">Save in place (no conversion)</option>
-              <option value="jxl" selected>Convert to JPEG XL</option>
+              <option value="store" selected>Save in place (no conversion)</option>
+              <option value="jxl">Convert to JPEG XL</option>
             </select>
           </label>
           <div id="jxl-options">
@@ -131,9 +133,11 @@ export class EncryptView {
               <span class="setting-val" id="jxl-quality-val">90</span>
             </label>
           </div>
-          <p class="hint">When converting, effort is chosen automatically per image to keep encoding around 5 seconds on this machine (the effort used is shown during export). Images larger than 5120 px on the long edge are downscaled before encoding.</p>
+          <p class="hint">When converting, effort is chosen automatically per image to keep encoding around 5 seconds on this machine (the effort used is shown during export). Full resolution is kept when this browser supports the 64-bit JXL encoder; otherwise images beyond ~20 megapixels are downscaled (the 32-bit encoder's 2 GB memory limit) and a warning is shown below.</p>
         </div>
         <div id="est-size" class="hint"></div>
+        <div id="est-warn" class="est-warn hidden"></div>
+        <div id="est-err" class="est-warn hidden"></div>
         <div id="edit-pw-row" class="settings hidden">
           <label class="setting" for="change-pw">
             <input type="checkbox" id="change-pw" />
@@ -161,6 +165,8 @@ export class EncryptView {
     this.qualitySlider = this.root.querySelector('#jxl-quality') as HTMLInputElement;
     this.qualityVal = this.root.querySelector('#jxl-quality-val') as HTMLSpanElement;
     this.estEl = this.root.querySelector('#est-size') as HTMLDivElement;
+    this.warnEl = this.root.querySelector('#est-warn') as HTMLDivElement;
+    this.errEl = this.root.querySelector('#est-err') as HTMLDivElement;
     this.statusEl = this.root.querySelector('#export-status') as HTMLDivElement;
 
     this.cancelBtn.addEventListener('click', () => {
@@ -179,6 +185,7 @@ export class EncryptView {
     this.modeSel.addEventListener('change', () => {
       this.jxlOptions.classList.toggle('hidden', this.modeSel.value !== 'jxl');
       this.updateEstimate();
+      this.updateTypeError();
     });
 
     (this.root.querySelector('#back-btn') as HTMLButtonElement).addEventListener('click', () => this.deps.onBack());
@@ -226,17 +233,21 @@ export class EncryptView {
     this.changePwBox.checked = false;
     this.editPwRow.classList.add('hidden');
     this.cancelBtn.classList.add('hidden');
-    this.modeSel.value = 'jxl';
-    this.jxlOptions.classList.remove('hidden');
+    this.modeSel.value = 'store';
+    this.jxlOptions.classList.add('hidden');
     this.losslessBox.checked = true;
     this.qualityRow.classList.add('hidden');
     this.qualitySlider.value = '90';
     this.qualitySlider.disabled = true;
     this.qualityVal.textContent = '90';
     this.estEl.textContent = '';
+    this.warnEl.textContent = '';
+    this.warnEl.classList.add('hidden');
+    this.errEl.textContent = '';
+    this.errEl.classList.add('hidden');
     (this.root.querySelector('.topbar-title') as HTMLDivElement).textContent = 'Encrypt Set';
     (this.root.querySelector('#encrypt-info') as HTMLParagraphElement).textContent =
-      'How it works: drop or pick images below, reorder them (drag or ↑/↓ — order = package order), pick a thumbnail (★), then Export .jxlp. You will be asked for a file name and a password (twice). Choose below whether to save the original files in place (no re-encoding) or convert them to JPEG XL (lossless or a chosen quality) — all in memory; the encrypted .jxlp downloads. Nothing is written to disk except the download.';
+      'How it works: drop or pick images below, reorder them (drag or ↑/↓ — order = package order), pick a thumbnail (★), then Export .jxlp. You will be asked for a file name and a password (twice). "Save in place" (the default) stores the original files untouched — one set then holds a single file type; mixed types are only possible with "Convert to JPEG XL" (lossless or a chosen quality), where every image becomes JXL. All in memory; the encrypted .jxlp downloads. Nothing is written to disk except the download.';
     this.renderList();
     this.statusEl.textContent = '';
   }
@@ -256,17 +267,21 @@ export class EncryptView {
     this.thumbIndex = Math.min(src.thumbIndex ?? 0, Math.max(0, src.names.length - 1));
     this.changePwBox.checked = false;
     this.editPwRow.classList.remove('hidden');
-    // Edit Set always defaults to "Save in place" — existing entries are reused
-    // bit-exact and nothing is re-encoded unless the user switches the mode
+    // Both New and Edit Set default to "Save in place" — existing entries are
+    // reused bit-exact and nothing is re-encoded unless the user switches the mode
     this.modeSel.value = 'store';
     this.jxlOptions.classList.add('hidden');
     (this.root.querySelector('.topbar-title') as HTMLDivElement).textContent = `Edit Set — ${src.fileName}`;
     (this.root.querySelector('#encrypt-info') as HTMLParagraphElement).textContent =
-      `How it works: the current ${src.count} images of "${src.fileName}" are listed below (marked "in set" — they are reused bit-exact, no re-encode). Drop or pick more images to append them, reorder with drag or ↑/↓, optionally sort by name, pick a thumbnail (★), then Export .jxlp to download the updated package (the set's password is reused automatically — tick the option below to set a new one). Mode defaults to "Save in place" so existing images are kept bit-exact; switch to "Convert to JPEG XL" to re-encode everything. To change the file on disk, use Refresh/Import on the downloaded file.`;
+      `How it works: the current ${src.count} images of "${src.fileName}" are listed below (marked "in set" — they are reused bit-exact, no re-encode). Drop or pick more images to append them, reorder with drag or ↑/↓, optionally sort by name, pick a thumbnail (★), then Export .jxlp to download the updated package (the set's password is reused automatically — tick the option below to set a new one). Mode defaults to "Save in place" so existing images are kept bit-exact; switch to "Convert to JPEG XL" to re-encode everything (this also allows mixing file types, since all become JXL). To change the file on disk, use Refresh/Import on the downloaded file.`;
     this.renderList();
   }
 
   private addFiles(files: File[]): void {
+    // Files are always added to the list; if the result mixes file types while
+    // "Save in place" is selected, updateTypeError() shows the inline error and
+    // greys out the export button. In "Convert to JPEG XL" mode mixing is fine —
+    // everything becomes JXL.
     for (const file of files) {
       if (!isAcceptedImage(file.name)) {
         toast(`"${file.name}" is not a supported format — use ${ACCEPTED_HINT}`, 4000);
@@ -275,6 +290,26 @@ export class EncryptView {
       this.images.push({ id: nextId++, fileName: file.name, size: file.size, file });
     }
     this.renderList();
+  }
+
+  /**
+   * Mixed file types are only a problem with "Save in place" (one set = one
+   * file type). Then the inline error banner is shown and Export .jxlp is
+   * greyed out; in "Convert to JPEG XL" mode everything becomes JXL, so the
+   * banner is hidden and the button stays usable.
+   */
+  private updateTypeError(): void {
+    const codecs = [...new Set(this.images.map((im) => (im.entry?.codec ?? codecFromFileName(im.fileName))))];
+    const mixed = this.modeSel.value !== 'jxl' && codecs.length > 1;
+    if (mixed) {
+      this.errEl.textContent = `Mixed file types (${codecs.map((c) => c.toUpperCase()).join(', ')}) — not allowed with "Save in place". Remove the other file types, or choose "Convert to JPEG XL": then every image is stored as JXL regardless of its original format.`;
+      this.errEl.classList.remove('hidden');
+      this.exportBtn.disabled = true;
+    } else {
+      this.errEl.textContent = '';
+      this.errEl.classList.add('hidden');
+      if (!this.busy) this.exportBtn.disabled = false;
+    }
   }
 
   /** Sniff pixel dimensions from the file header (first 64 KB, plus last 64 KB for AVIF/HEIC whose meta box sits at the end). */
@@ -318,10 +353,33 @@ export class EncryptView {
       }
       const mode: EstimateMode = this.modeSel.value === 'jxl' ? 'jxl' : 'store';
       const bytes = estimatePackageBytes(items, mode, this.losslessBox.checked, Number(this.qualitySlider.value));
+      let warning = '';
+      // 32-bit fallback active: tell the user when an image exceeds the cap,
+      // with its actual vs. downscaled resolution (largest image decides)
+      if (mode === 'jxl' && !has64BitEncoder()) {
+        let largest: { width: number; height: number } | null = null;
+        for (const it of items) {
+          if (it.width && it.height && (!largest || it.width * it.height > largest.width * largest.height)) {
+            largest = { width: it.width, height: it.height };
+          }
+        }
+        if (largest && largest.width * largest.height > MAX_ENCODE_PIXELS) {
+          const s = encodeScaleForPixels(largest.width, largest.height);
+          const dw = Math.floor(largest.width * s), dh = Math.floor(largest.height * s);
+          warning = `Downscale warning: the 64-bit JXL encoder is not active (unsupported in this browser or disabled in Settings), so the largest image (${largest.width}x${largest.height}, ${((largest.width * largest.height) / 1e6).toFixed(1)} MP) will be downscaled to ${dw}x${dh} (~${(MAX_ENCODE_PIXELS / 1e6).toFixed(0)} MP cap). Choose "Save in place" to keep the full resolution.`;
+        }
+      }
       this.estEl.textContent = this.images.length
         ? `Estimated Size: ${formatBytes(bytes)} (${this.images.length} image${this.images.length === 1 ? '' : 's'}, ${mode === 'store' ? 'stored as-is' : this.losslessBox.checked ? 'lossless JXL' : `JXL quality ${this.qualitySlider.value}`})`
         : '';
+      this.warnEl.textContent = warning;
+      this.warnEl.classList.toggle('hidden', !warning);
     })();
+  }
+
+  /** Re-evaluate encoder-dependent hints (called when the 64-bit encoder setting changes in Settings). */
+  refreshEncoderHints(): void {
+    this.updateEstimate();
   }
 
   private move(id: number, delta: number): void {
@@ -360,8 +418,10 @@ export class EncryptView {
 
       const name = document.createElement('span');
       name.className = 'enc-name';
-      name.textContent = `${position + 1}. ${im.displayName ?? im.fileName}`;
-      name.title = im.displayName ?? im.fileName;
+      // always the original file name (with extension) — in Edit Set the
+      // display name alone would hide the format
+      name.textContent = `${position + 1}. ${im.fileName}`;
+      name.title = im.fileName;
 
       const size = document.createElement('span');
       size.className = 'enc-size';
@@ -422,6 +482,7 @@ export class EncryptView {
       this.listEl.append(li);
     });
     this.updateEstimate();
+    this.updateTypeError();
   }
 
   private async export(): Promise<void> {
@@ -429,6 +490,16 @@ export class EncryptView {
     if (this.images.length === 0) {
       toast('Add at least one image');
       return;
+    }
+    // safety net: in "Save in place" mode one set = one file type; in JXL mode
+    // everything is converted, so mixing is allowed there. (The export button
+    // is already greyed out in this case — this is just a guard.)
+    if (this.modeSel.value !== 'jxl') {
+      const codecs = new Set(this.images.map((im) => (im.entry?.codec ?? codecFromFileName(im.fileName))));
+      if (codecs.size > 1) {
+        this.updateTypeError();
+        return;
+      }
     }
     // In Edit Set the package is already open in memory: reuse its password
     // automatically unless "change password" is checked (only prompt when no
@@ -493,7 +564,8 @@ export class EncryptView {
           continue;
         }
         // convert to JPEG XL; predict the effort the worker will pick, from the
-        // file header (no decode needed); long edge is capped at 5120 before encoding.
+        // file header (no decode needed), at the pixel count actually encoded
+        // (the worker applies the MAX_ENCODE_PIXELS budget itself).
         // AVIF/HEIC may keep their meta box at the END of the file, so when
         // the head yields nothing, also scan the last 64 KB.
         let header: { width: number; height: number } | null = im.dims ?? null;
@@ -503,8 +575,8 @@ export class EncryptView {
         }
         let effEffort = options.effort;
         if (header) {
-          const scale = Math.min(1, 5120 / Math.max(header.width, header.height));
-          const px = Math.floor(header.width * scale) * Math.floor(header.height * scale);
+          const budget = has64BitEncoder() ? Number.MAX_SAFE_INTEGER : MAX_ENCODE_PIXELS;
+          const px = Math.min(header.width * header.height, budget);
           effEffort = pickEffortForTimeBudget(px, cal.mpPerSecAtEffort7, ENCODE_TIME_BUDGET_SEC, options.effort);
         }
         this.statusEl.textContent = `Encoding ${i + 1}/${this.images.length}: ${im.fileName} (effort ${effEffort}${lossless ? ', lossless' : `, quality ${quality}`})`;
@@ -516,7 +588,11 @@ export class EncryptView {
         if (lossy) {
           toast(`${im.fileName} was encoded LOSSY (last resort for an oversized image) — no longer bit-exact`, 6000);
         }
-        encoded.push({ name: base, fileName: im.file!.name, codec: 'jxl', data: new Uint8Array(buffer) });
+        // stored as JXL, so the entry is NAMED .jxl (not the original extension):
+        // everywhere the set is shown or exported, the file-type ending matches
+        // what is actually stored. Old sets keep their original names — readers
+        // just take the stored string.
+        encoded.push({ name: base, fileName: `${base}.jxl`, codec: 'jxl', data: new Uint8Array(buffer) });
       }
       if (this.cancelRequested) {
         this.statusEl.textContent = 'Export cancelled';

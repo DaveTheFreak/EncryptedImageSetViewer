@@ -15,8 +15,8 @@ import { ExportSetView } from './export-set-view.js';
 import { SettingsView } from './settings-view.js';
 import { promptPassword, toast } from './password-dialog.js';
 import { perfLog, getPerfLog, getPerfLogText, isDevMode } from './perflog.js';
-import { isBrowserDecodeEnabled, setFeatureAvailability } from './app-settings.js';
-import { setNativeJxlEnabled, probeNativeJxlDecode } from '../core/jxl.js';
+import { isBrowserDecodeEnabled, is64BitEncoderEnabled, setFeatureAvailability } from './app-settings.js';
+import { setNativeJxlEnabled, probeNativeJxlDecode, probeEncoder64, setEncoder64Allowed, wasmMemory64Supported } from '../core/jxl.js';
 import { detectWebGpuAvailable } from './renderer.js';
 import { Password } from '../core/kdf.js';
 import { SessionStore } from '../core/session.js';
@@ -49,9 +49,13 @@ if (isDevMode()) {
     const log = getPerfLog();
     const navs = log.filter((e) => e.ev === 'nav').slice(-3);
     const decs = log.filter((e) => e.ev === 'decode').slice(-3);
+    const enc = log.filter((e) => e.ev === 'encoder64').slice(-1)[0];
+    const encs = log.filter((e) => e.ev === 'encode-source').slice(-3);
     el.textContent =
+      'enc64:' + (enc ? ` worker=${enc.worker} forced=${enc.forced} mem64=${enc.memory64}` : ' probing…') + '\n' +
       'nav:  ' + (navs.map((n) => `hit=${n.hit} tot=${n.total}ms r=${n.render}ms ${n.kind}`).join(' | ') || '-') + '\n' +
-      'dec:  ' + (decs.map((d) => `${d.ms}ms be=${d.backend} ${d.w}x${d.h}`).join(' | ') || '-');
+      'dec:  ' + (decs.map((d) => `${d.ms}ms be=${d.backend} ${d.w}x${d.h}`).join(' | ') || '-') + '\n' +
+      'enc:  ' + (encs.map((e) => `64=${e.encoder64} e${e.effort} ${e.downscaled ? 'down' : 'full'} ${e.outKB}KB${e.lossy ? ' LOSSY' : ''}`).join(' | ') || '-');
   }, 500);
 }
 perfLog('startup', {
@@ -73,12 +77,25 @@ perfLog('startup', {
 setNativeJxlEnabled(isBrowserDecodeEnabled());
 worker.setNativeJxlEnabled(isBrowserDecodeEnabled());
 
+// apply the force-disable-64 testing toggle, then probe once whether this
+// browser can run the shipped 64-bit (memory64) JXL encoder; the 32-bit
+// fallback with its pixel cap is used when it cannot or is force-disabled
+const enc64Allowed = is64BitEncoderEnabled();
+setEncoder64Allowed(enc64Allowed);
+void worker.setEncoder64Allowed(enc64Allowed);
+void (async () => {
+  const mainAvail = await probeEncoder64();
+  const workerAvail = await worker.probeEncoder64();
+  perfLog('encoder64', { main: mainAvail ? 1 : 0, worker: workerAvail ? 1 : 0, enabled: enc64Allowed ? 1 : 0, memory64: wasmMemory64Supported() ? 1 : 0 });
+})();
+
 // startup feature detection: grey out Settings checkboxes for features this
 // browser/device can't do (WebGPU adapter, native JXL decode)
 void (async () => {
   const [webgpu, nativeDecode] = await Promise.all([detectWebGpuAvailable(), probeNativeJxlDecode()]);
-  setFeatureAvailability({ webgpu, nativeDecode });
-  perfLog('feature-availability', { webgpu: webgpu ? 1 : 0, nativeDecode: nativeDecode ? 1 : 0 });
+  const memory64 = wasmMemory64Supported();
+  setFeatureAvailability({ webgpu, nativeDecode, memory64 });
+  perfLog('feature-availability', { webgpu: webgpu ? 1 : 0, nativeDecode: nativeDecode ? 1 : 0, memory64: memory64 ? 1 : 0 });
 })();
 
 /**
@@ -684,6 +701,7 @@ settingsView = new SettingsView({
   isActive: () => activeView === 'settings',
   onBack: () => showView('main'),
   onWebGpuChanged: () => void mainView.applyRendererPreference(),
+  onEncoder64Changed: () => encryptView.refreshEncoderHints(),
 });
 
 

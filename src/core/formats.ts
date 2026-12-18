@@ -166,6 +166,12 @@ export function codecFromFileName(name: string): EntryCodec {
   return formatForFileName(name)?.codec ?? 'other';
 }
 
+/** Canonical file extension (with dot) for a stored codec; null for 'other'. */
+export function extensionForCodec(codec: EntryCodec): string | null {
+  const exts = formatForCodec(codec).extensions;
+  return exts.length > 0 ? exts[0] : null;
+}
+
 /** All extensions accepted when picking/dropping images into Encrypt Set. */
 export function acceptedExtensions(): string[] {
   return FORMATS.filter((f) => f.accepted).flatMap((f) => f.extensions);

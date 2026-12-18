@@ -8,6 +8,17 @@
 import type { WorkerPool } from './worker-pool.js';
 import type { PackageView } from './state.js';
 import { promptPassword, toast } from './password-dialog.js';
+import { extensionForCodec, formatForCodec } from '../core/formats.js';
+import type { EntryCodec } from '../core/package.js';
+
+const MIME_FOR_CODEC: Record<EntryCodec, string> = {
+  jxl: 'image/jxl',
+  png: 'image/png',
+  jpeg: 'image/jpeg',
+  heic: 'image/heic',
+  avif: 'image/avif',
+  other: 'application/octet-stream',
+};
 
 export interface ExportSetViewDeps {
   worker: WorkerPool;
@@ -26,7 +37,8 @@ export class ExportSetView {
   private thumbBox: HTMLDivElement;
   private thumbCanvas: HTMLCanvasElement;
   private busy = false;
-  private sources: { id: string; fileName: string; names: string[]; fileNames?: string[] }[] = [];
+  private sources: { id: string; fileName: string; names: string[]; fileNames?: string[]; codecs?: EntryCodec[] }[] = [];
+  private listEl: HTMLUListElement;
   private setInfo = '';
 
   constructor(deps: ExportSetViewDeps) {
@@ -40,7 +52,7 @@ export class ExportSetView {
         <div class="topbar-title">Export Set</div>
       </header>
       <div class="encrypt-body">
-        <p class="hint info-text">How it works: drop a .jxlp set below (or it is loaded automatically from the Packages list via right-click → Export). After the password prompt, every image in the set is downloaded individually — in the stored format or as a lossless PNG, chosen below. The set itself is not modified.</p>
+        <p class="hint info-text">How it works: drop a .jxlp set below (or it is loaded automatically from the Packages list via right-click → Export). After the password prompt, every image in the set is downloaded individually — in the stored format (listed per image below, e.g. .jxl) or as a lossless PNG, chosen below. The set itself is not modified.</p>
         <div id="drop-zone" tabindex="0">
           <p>Drop a .jxlp package here or click to pick</p>
           <p class="hint">Every image inside can be exported individually</p>
@@ -53,7 +65,7 @@ export class ExportSetView {
         <div class="export-options">
           <label for="export-format">Image Type
             <select id="export-format" class="btn small">
-              <option value="source" selected>Same as Source (bit-exact)</option>
+              <option value="source" selected>Stored format (bit-exact, as saved in the set)</option>
               <option value="png">PNG (lossless)</option>
             </select>
           </label>
@@ -62,6 +74,7 @@ export class ExportSetView {
           <button id="export-set-btn" class="btn primary hidden">Export</button>
           <div id="export-set-status"></div>
         </div>
+        <ul id="export-list" class="export-list"></ul>
       </div>`;
 
     this.dropZone = this.root.querySelector('#drop-zone') as HTMLDivElement;
@@ -71,6 +84,7 @@ export class ExportSetView {
     this.formatSel = this.root.querySelector('#export-format') as HTMLSelectElement;
     this.thumbBox = this.root.querySelector('#export-thumb-box') as HTMLDivElement;
     this.thumbCanvas = this.root.querySelector('#export-thumb-canvas') as HTMLCanvasElement;
+    this.listEl = this.root.querySelector('#export-list') as HTMLUListElement;
     this.exportBtn.addEventListener('click', () => void this.doExport());
 
     (this.root.querySelector('#back-btn') as HTMLButtonElement).addEventListener('click', () => this.deps.onBack());
@@ -107,13 +121,14 @@ export class ExportSetView {
   /** Auto-load already-open sets from the main view (right-click > Export on a multi-selection). */
   loadPackages(pkgs: PackageView[]): void {
     this.reset();
-    this.sources = pkgs.map((p) => ({ id: p.id, fileName: p.fileName, names: p.names, fileNames: p.fileNames }));
+    this.sources = pkgs.map((p) => ({ id: p.id, fileName: p.fileName, names: p.names, fileNames: p.fileNames, codecs: p.codecs as EntryCodec[] | undefined }));
     const total = this.sources.reduce((n, s) => n + s.names.length, 0);
     this.setInfo = this.sources.length === 1
       ? `${pkgs[0].fileName} (${pkgs[0].count} image${pkgs[0].count === 1 ? '' : 's'})`
       : `${this.sources.length} sets (${total} images)`;
     this.statusEl.textContent = `Set${this.sources.length === 1 ? '' : 's'} added: ${this.setInfo}. Press Export.`;
     this.exportBtn.classList.remove('hidden');
+    this.renderList();
     void this.showThumbnail();
   }
 
@@ -124,6 +139,31 @@ export class ExportSetView {
     this.statusEl.textContent = '';
     this.thumbBox.classList.add('hidden');
     this.formatSel.value = 'source';
+    this.listEl.innerHTML = '';
+  }
+
+  /** Per-image list with the stored format (extension from the entry codec). */
+  private renderList(): void {
+    this.listEl.innerHTML = '';
+    for (const src of this.sources) {
+      src.names.forEach((n, i) => {
+        const li = document.createElement('li');
+        const codec = src.codecs?.[i] ?? 'jxl';
+        const ext = extensionForCodec(codec);
+        const label = formatForCodec(codec).label;
+        const orig = src.fileNames?.[i] ?? n;
+        const name = document.createElement('span');
+        name.textContent = orig;
+        const fmt = document.createElement('span');
+        fmt.className = 'hint';
+        // show the actual exported file name: a PNG converted to JXL inside the
+        // set is stored and exported as .jxl, not as .png
+        const exportName = ext ? `${orig.replace(/\.[^.]*$/, '')}${ext}` : orig;
+        fmt.textContent = exportName === orig ? ` (${label})` : ` → saved as ${exportName} (${label})`;
+        li.append(name, fmt);
+        this.listEl.append(li);
+      });
+    }
   }
 
   /**
@@ -180,7 +220,9 @@ export class ExportSetView {
             fileName: file.name,
             names: res.entries.map((e) => e.name),
             fileNames: res.entries.map((e) => e.fileName),
+            codecs: res.entries.map((e) => e.codec),
           }];
+          this.renderList();
           void this.showThumbnail();
           break;
         } catch (err) {
@@ -196,6 +238,7 @@ export class ExportSetView {
       this.setInfo = `${file.name} (${count} image${count === 1 ? '' : 's'})`;
       this.statusEl.textContent = `Set added: ${this.setInfo}. Press Export.`;
       this.exportBtn.classList.remove('hidden');
+      this.renderList();
     } catch (err) {
       this.statusEl.textContent = `Could not add set: ${(err as Error).message}`;
     } finally {
@@ -205,9 +248,9 @@ export class ExportSetView {
 
   /**
    * Export the added set(s): every image is downloaded individually, either
-   * bit-exact in the stored format ("Same as Source" — currently JPEG XL,
-   * decrypted only, never re-encoded) or decoded and re-encoded as a lossless
-   * compressed 8-bit PNG.
+   * bit-exact in the stored format ("Stored format" — decrypted only, never
+   * re-encoded; file named by the stored codec, e.g. .jxl for converted
+   * images) or decoded and re-encoded as a lossless compressed 8-bit PNG.
    */
   private async doExport(): Promise<void> {
     if (this.busy || this.sources.length === 0) return;
@@ -215,7 +258,7 @@ export class ExportSetView {
     this.exportBtn.disabled = true;
     const format = this.formatSel.value === 'png' ? 'png' : 'source';
     try {
-      this.statusEl.textContent = `Exporting ${this.setInfo} as ${format === 'png' ? 'PNG' : 'original files'}…`;
+      this.statusEl.textContent = `Exporting ${this.setInfo} as ${format === 'png' ? 'PNG' : 'stored format'}…`;
       const total = this.sources.reduce((n, s) => n + s.names.length, 0);
       let done = 0;
       // stream one image at a time so huge sets never buffer all exports at once
@@ -232,13 +275,17 @@ export class ExportSetView {
             fileName = this.sources.length === 1 ? `${safeName}.png` : `${setBase}__${safeName}.png`;
             mime = 'image/png';
           } else {
-            // stored format: decrypt only, download the original file name bit-exact
+            // stored format: decrypt only, download bit-exact — named by the
+            // STORED codec, not the original file name (a JPEG converted to
+            // JXL inside the set exports as .jxl with JXL content)
             const res = await this.deps.worker.decryptEntryStored(src.id, i);
             buffer = res.buffer;
             const orig = src.fileNames?.[i] ?? `${src.names[i]}.jxl`;
-            const safeName = orig.replace(/[\\/:*?"<>|]/g, '_');
+            const base = orig.replace(/\.[^.]*$/, '');
+            const ext = extensionForCodec(res.codec);
+            const safeName = (ext ? `${base}${ext}` : orig).replace(/[\\/:*?"<>|]/g, '_');
             fileName = this.sources.length === 1 ? safeName : `${setBase}__${safeName}`;
-            mime = 'image/jxl';
+            mime = MIME_FOR_CODEC[res.codec] ?? 'application/octet-stream';
           }
           const blob = new Blob([buffer], { type: mime });
           const url = URL.createObjectURL(blob);
@@ -251,6 +298,10 @@ export class ExportSetView {
           window.setTimeout(() => URL.revokeObjectURL(url), 5000);
           done++;
           this.statusEl.textContent = `Exported ${done}/${total} files`;
+          // pace the downloads: browsers throttle rapid automatic downloads and
+          // silently drop them — fast stored-format exports (e.g. HEIC) hit this
+          // long before slow PNG re-encodes do
+          if (done < total) await new Promise((r) => setTimeout(r, 250));
         }
       }
       this.statusEl.textContent = `Done: ${total} file${total === 1 ? '' : 's'} downloaded (${format === 'png' ? 'lossless PNG' : 'bit-exact stored format'})`;

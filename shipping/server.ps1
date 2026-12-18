@@ -1,4 +1,4 @@
-# JXL Encrypted Image Set Viewer - zero-dependency local server (Windows PowerShell).
+# Encrypted Image Set Viewer - zero-dependency local server (Windows PowerShell).
 # Serves ./dist on http://localhost:4173 and shuts itself down a few seconds
 # after the app tab says goodbye (GET /__shutdown). Any real page load cancels
 # a pending shutdown, so reloading the tab does not kill the server.

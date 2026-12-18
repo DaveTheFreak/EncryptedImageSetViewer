@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { encodeJxl, decodeJxl, buildEncodeAttempts, pickEffortForTimeBudget, resetEncoderModule, type RawImage } from '../src/core/jxl.js';
+import { encodeJxl, decodeJxl, buildEncodeAttempts, pickEffortForTimeBudget, resetEncoderModule, encodeScaleForPixels, MAX_ENCODE_PIXELS, wasmMemory64Supported, maxEncodePixels, probeEncoder64, setEncoder64Allowed, isEncoder64Allowed, type RawImage } from '../src/core/jxl.js';
 import { buildPackage, parsePackage, openPackageIndex, decryptEntry } from '../src/core/package.js';
 
 function testPattern(size = 64): RawImage {
@@ -87,6 +87,29 @@ describe('jxl codec wrapper', () => {
     const lossy = buildEncodeAttempts({ width: 100, height: 100, data: new Uint8ClampedArray(40000) }, { lossless: false, quality: 80, effort: 9 });
     expect(lossy[0]).toEqual({ lossless: false, quality: 80, effort: 9 });
     expect(lossy.every((a) => !a.lossless)).toBe(true);
+  });
+
+  it('memory64 probe + 64-bit encoder fallback (no /jxl64 module in tests)', async () => {
+    expect(typeof wasmMemory64Supported()).toBe('boolean');
+    // without the shipped 64-bit module the encode budget stays at the 32-bit cap
+    expect(await maxEncodePixels()).toBe(MAX_ENCODE_PIXELS);
+    expect(await probeEncoder64()).toBe(false);
+  });
+
+  it('setEncoder64Allowed(false) force-disables the 64-bit encoder path', async () => {
+    setEncoder64Allowed(false);
+    expect(isEncoder64Allowed()).toBe(false);
+    expect(await probeEncoder64()).toBe(false); // even if the browser supports memory64
+    expect(await maxEncodePixels()).toBe(MAX_ENCODE_PIXELS); // 32-bit cap applies
+    setEncoder64Allowed(true);
+    expect(isEncoder64Allowed()).toBe(true);
+  });
+
+  it('encodeScaleForPixels: small images untouched, huge images capped at MAX_ENCODE_PIXELS', () => {
+    expect(encodeScaleForPixels(4000, 3000)).toBe(1); // 12 MP < budget
+    const s = encodeScaleForPixels(8256, 5504); // 44 MP camera file
+    expect(s).toBeLessThan(1);
+    expect(Math.floor(8256 * s) * Math.floor(5504 * s)).toBeLessThanOrEqual(MAX_ENCODE_PIXELS);
   });
 
   it('repeated encodes keep working after resetEncoderModule (worker memory hygiene)', async () => {

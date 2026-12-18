@@ -4,8 +4,8 @@
  *
  *  - Save in place: the stored bytes are the original file, so the entry
  *    size is known exactly (file size on disk / stored byteLength when editing).
- *  - Convert to JPEG XL: estimate from pixel count (after the app's 5120 px
- *    long-edge encode cap) times a compression ratio:
+ *  - Convert to JPEG XL: estimate from pixel count (after the app's
+ *    MAX_ENCODE_PIXELS encode budget, see jxl.ts) times a compression ratio:
  *      lossless  — photo-like sources (jpeg/avif/heic): ~0.30 of raw RGBA
  *                  (measured on the bundled libjxl with real 8K photos),
  *                  graphics (png/webp/gif/bmp): ~0.12
@@ -18,13 +18,14 @@
  */
 
 import { formatForFileName } from './formats.js';
+import { MAX_ENCODE_PIXELS, has64BitEncoder } from './jxl.js';
 
 export type EstimateMode = 'store' | 'jxl';
 
 export interface EstimateItem {
   /** Original file size in bytes (new files), or stored byteLength (existing entries). */
   fileSize: number;
-  /** Pixel dimensions when known (from the header sniff); capped at 5120 long edge. */
+  /** Pixel dimensions when known (from the header sniff); capped at MAX_ENCODE_PIXELS. */
   width?: number;
   height?: number;
   /** True for photo-like source formats (jpeg/avif/heic), false for graphics. */
@@ -32,9 +33,6 @@ export interface EstimateItem {
   /** True when this item is an already-encoded entry reused from an open set (edit mode). */
   isStoredEntry?: boolean;
 }
-
-/** Long-edge cap the encoder applies before encoding (see codec-worker). */
-export const ESTIMATE_MAX_LONG_EDGE = 5120;
 
 /** Per-entry container overhead: nonce + length + Poly1305 tag. */
 export const ENTRY_OVERHEAD_BYTES = 24 + 8 + 16;
@@ -48,7 +46,9 @@ export function isPhotoFileName(name: string): boolean {
 }
 
 function effectivePixels(width: number, height: number): number {
-  const scale = Math.min(1, ESTIMATE_MAX_LONG_EDGE / Math.max(width, height));
+  // uncapped when the 64-bit memory64 encoder is available in this browser
+  const budget = has64BitEncoder() ? Number.MAX_SAFE_INTEGER : MAX_ENCODE_PIXELS;
+  const scale = Math.min(1, Math.sqrt(budget / (width * height)));
   return Math.max(1, Math.floor(width * scale)) * Math.max(1, Math.floor(height * scale));
 }
 

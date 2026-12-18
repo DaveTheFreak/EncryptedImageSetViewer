@@ -52,6 +52,95 @@ function getEncModule(): Promise<JxlEncModule> {
 }
 
 /**
+ * 64-bit WASM (memory64): engines that ship it can run modules compiled with
+ * -sMEMORY64, whose linear memory is NOT capped at 4 GB. We ship such a JXL
+ * encoder as /jxl64/jxl_enc64.js + .wasm (public dir). When the browser lacks
+ * memory64 — or the files are missing — we fall back to the bundled 32-bit
+ * encoder and its 2 GB / MAX_ENCODE_PIXELS cap.
+ */
+export function wasmMemory64Supported(): boolean {
+  try {
+    // the 'i64' memory index only exists when the engine has memory64 enabled
+    const mem = new WebAssembly.Memory({ initial: 1, maximum: 2, index: 'i64' } as unknown as WebAssembly.MemoryDescriptor);
+    return mem.buffer.byteLength === 65536;
+  } catch {
+    return false;
+  }
+}
+
+const ENC64_JS = '/jxl64/jxl_enc64.js';
+const ENC64_WASM = '/jxl64/jxl_enc64.wasm';
+
+let enc64Promise: Promise<JxlEncModule | null> | null = null;
+let enc64Available = false;
+let enc64Allowed = true;
+
+/**
+ * Allow or block the 64-bit (memory64) encoder regardless of browser support —
+ * Settings toggle, so both encoder paths can be exercised. Resets any probed
+ * module state; call probeEncoder64() afterwards to set has64BitEncoder().
+ */
+export function setEncoder64Allowed(allowed: boolean): void {
+  enc64Allowed = allowed;
+  enc64Promise = null;
+  enc64Available = false;
+}
+
+async function getEnc64Module(): Promise<JxlEncModule | null> {
+  if (!enc64Promise) {
+    enc64Promise = (async (): Promise<JxlEncModule | null> => {
+      if (!enc64Allowed || !wasmMemory64Supported()) return null;
+      try {
+        const origin = (globalThis as { location?: Location }).location?.origin;
+        const jsUrl = origin ? new URL(ENC64_JS, origin).href : ENC64_JS;
+        const wasmUrl = origin ? new URL(ENC64_WASM, origin).href : ENC64_WASM;
+        // non-literal specifier + @vite-ignore: stays a runtime import, so the
+        // build does not fail when the 64-bit files are not shipped yet
+        const factory = (await import(/* @vite-ignore */ jsUrl)).default;
+        const res = await fetch(wasmUrl);
+        if (!res.ok) return null;
+        const wasmBinary = await res.arrayBuffer();
+        // memory64 module: instantiate from a compiled module (the generated
+        // glue does not read moduleArg.wasmBinary)
+        const wasmModule = await WebAssembly.compile(wasmBinary);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const instantiateWasm = (imports: WebAssembly.Imports, cb: (i: WebAssembly.Instance) => void) => {
+          const inst = new WebAssembly.Instance(wasmModule, imports);
+          cb(inst);
+          return inst.exports;
+        };
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        return (await initEmscriptenModule(factory as any, undefined, { noInitialRun: true, instantiateWasm } as any)) as JxlEncModule;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return enc64Promise;
+}
+
+/** Probe once (call at startup): is the 64-bit encoder usable in this browser? */
+export async function probeEncoder64(): Promise<boolean> {
+  enc64Available = (await getEnc64Module()) !== null;
+  return enc64Available;
+}
+
+/** Whether the 64-bit encoder is currently allowed (Settings toggle, not probe). */
+export function isEncoder64Allowed(): boolean {
+  return enc64Allowed;
+}
+
+/** Sync flag for UI/estimates after probeEncoder64() ran. */
+export function has64BitEncoder(): boolean {
+  return enc64Available;
+}
+
+/** Pixel budget for one encode: uncapped with the 64-bit encoder, else 20 MP. */
+export async function maxEncodePixels(): Promise<number> {
+  return (await getEnc64Module()) !== null ? Number.MAX_SAFE_INTEGER : MAX_ENCODE_PIXELS;
+}
+
+/**
  * After an emscripten abort() the runtime is dead, so the next attempt must
  * use a freshly instantiated module. Also used to release the (never
  * shrinking) WASM memory after an encode so repeated encodes in the same
@@ -59,11 +148,22 @@ function getEncModule(): Promise<JxlEncModule> {
  */
 export function resetEncoderModule(): void {
   encModulePromise = null;
+  enc64Promise = null;
 }
 
-function isAbortError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return msg.includes('Aborted') || msg.includes('abort(');
+/**
+ * Release encoder memory between encodes WITHOUT dropping a healthy 64-bit
+ * module: the 32-bit module (fixed 2 GB cap) is always dropped so repeated
+ * encodes keep headroom, but the 64-bit (memory64) instance is kept when
+ * active. Re-instantiating it right after a large encode can fail with
+ * "Cannot allocate Wasm memory for new instance" while the previous multi-GB
+ * heap is not yet garbage-collected — one reused heap (max 16 GiB) is strictly
+ * better than stacking several. A dead (aborted) 64-bit runtime is already
+ * dropped by the resetEncoderModule() call in encodeJxl's catch path.
+ */
+export function releaseEncoderMemory(): void {
+  encModulePromise = null;
+  if (!has64BitEncoder()) enc64Promise = null;
 }
 
 function getDecModule(): Promise<JxlDecModule> {
@@ -89,6 +189,22 @@ function fullEncodeOptions(options: JxlEncodeOptions): Record<string, unknown> {
  */
 export function capEffortForPixels(pixels: number, requested: number): number {
   return pixels > 12_000_000 ? Math.min(requested, 3) : requested;
+}
+
+/**
+ * Pixel-count budget for ONE JXL encode. The single-threaded WASM encoder has
+ * a 2 GB linear-memory cap; measured on this build: 20 MP lossless encodes
+ * fine even at effort 3, 22 MP aborts ("memory access out of bounds") at ANY
+ * effort, lossless or lossy, progressive or not — so ~45 MP (a 44 MP camera
+ * file) can never be encoded as a single JXL frame with this codec build.
+ * Encode paths must downscale to this budget (aspect preserved) before
+ * calling the encoder.
+ */
+export const MAX_ENCODE_PIXELS = 20_000_000;
+
+/** Aspect-preserving scale that brings w*h at or below the given pixel budget. */
+export function encodeScaleForPixels(width: number, height: number, budget: number = MAX_ENCODE_PIXELS): number {
+  return Math.min(1, Math.sqrt(budget / (width * height)));
 }
 
 /**
@@ -153,7 +269,9 @@ export async function encodeJxl(image: RawImage, options: JxlEncodeOptions): Pro
   let lastErr: unknown = null;
   for (const attempt of buildEncodeAttempts(image, options)) {
     try {
-      const module = await getEncModule();
+      // prefer the 64-bit (memory64) encoder when the browser supports it and
+      // the module is shipped; otherwise the bundled 32-bit 2 GB encoder
+      const module = (await getEnc64Module()) ?? (await getEncModule());
       const fullOptions = fullEncodeOptions(attempt);
       let result: Uint8Array | null = null;
       try {
@@ -165,7 +283,10 @@ export async function encodeJxl(image: RawImage, options: JxlEncodeOptions): Pro
       return result.buffer.slice(result.byteOffset, result.byteOffset + result.byteLength) as ArrayBuffer;
     } catch (err) {
       lastErr = err;
-      if (isAbortError(err)) resetEncoderModule();
+      // Any throw from module.encode (abort, "memory access out of bounds",
+      // "unreachable") can leave the WASM runtime dead — always reset, so the
+      // next attempt gets a fresh module instead of stacking dead 2 GB heaps.
+      resetEncoderModule();
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));

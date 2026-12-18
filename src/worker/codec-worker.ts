@@ -16,7 +16,7 @@ import {
   type PackageIndexEntry,
   type PackageImageInput,
 } from '../core/package.js';
-import { decodeJxlWithBackend, encodeJxl, resetEncoderModule, buildEncodeAttempts, pickEffortForTimeBudget, ENCODE_TIME_BUDGET_SEC, setNativeJxlEnabled, type RawImage, type JxlEncodeOptions } from '../core/jxl.js';
+import { decodeJxlWithBackend, encodeJxl, releaseEncoderMemory, buildEncodeAttempts, pickEffortForTimeBudget, ENCODE_TIME_BUDGET_SEC, setNativeJxlEnabled, encodeScaleForPixels, maxEncodePixels, probeEncoder64, setEncoder64Allowed, has64BitEncoder, type RawImage, type JxlEncodeOptions } from '../core/jxl.js';
 
 import { formatForCodec, formatForFileName, VIEW_MAX_LONG_EDGE, type EntryCodec } from '../core/formats.js';
 import { sha256 } from 'hash-wasm';
@@ -53,6 +53,8 @@ type Request =
   | { id: number; type: 'encodeThumbnail'; fileName: string; raw: ArrayBuffer }
   | { id: number; type: 'decryptThumbnail'; packageId: string }
   | { id: number; type: 'buildPackage'; images: PackageImageInput[]; password: Uint8Array; thumbnail?: ArrayBuffer }
+  | { id: number; type: 'probeEncoder64' }
+  | { id: number; type: 'setEncoder64Allowed'; allowed: boolean }
   | { id: number; type: 'resetEncoder' }
   | { id: number; type: 'setNativeJxl'; enabled: boolean }
   | { id: number; type: 'calibrate' }
@@ -76,15 +78,11 @@ function fail(id: number, error: string, code?: 'auth' | 'malformed'): void {
 }
 
 /**
- * The WASM encoder is capped at 2 GB of memory; measured safe up to ~14.2 MP
- * (lossless), larger aborts. Guard: downscale (aspect preserved) so the long
- * edge is at most 5120 px — never below 5120 on the long side, so 16:9 8K
- * becomes exactly 5120x2880 and wider ratios keep 5120 as the length (e.g.
- * 17:9 -> ~5120x2710). This happens BEFORE the encoder ever sees the image
- * (running the encoder on a 33 MP image aborts its WASM module, and stacked
- * dead 2 GB modules break later retries).
+ * Encode pixel budget: the image is downscaled (aspect preserved) so its pixel
+ * count is at most MAX_ENCODE_PIXELS BEFORE the encoder ever sees it — running
+ * the 2 GB-capped WASM encoder on a larger image aborts the module. See
+ * jxl.ts for the measured ceiling (16 MP ok, 24 MP aborts at any effort).
  */
-const MAX_ENCODE_LONG_EDGE = 5120;
 const MIN_FALLBACK_SCALE = 0.35; // below this, accept a lossy encode instead
 
 /** This worker's measured encoder throughput at effort 7 (MP/s), set by 'calibrate'. */
@@ -178,8 +176,9 @@ async function decodeSource(fileName: string, raw: ArrayBuffer, maxLongEdge?: nu
  * Only below MIN_FALLBACK_SCALE do we accept a lossy encode as last resort.
  */
 async function encodeWithFallback(img: RawImage, options: JxlEncodeOptions): Promise<{ buffer: ArrayBuffer; downscaledTo?: { width: number; height: number }; lossy: boolean }> {
-  // long edge capped at 5120, never downscaled below that on the long side
-  let scale = Math.min(1, MAX_ENCODE_LONG_EDGE / Math.max(img.width, img.height));
+  // pixel count capped at the active encode budget (uncapped when the 64-bit
+  // memory64 encoder is available in this browser) before the first attempt
+  let scale = encodeScaleForPixels(img.width, img.height, await maxEncodePixels());
   let work = downscaleRaw(img, scale);
   for (;;) {
     const downscaledTo = scale < 1 ? { width: work.width, height: work.height } : undefined;
@@ -322,6 +321,20 @@ async function handle(req: Request): Promise<void> {
       }
       return;
     }
+    case 'probeEncoder64': {
+      // can this browser run the shipped 64-bit (memory64) JXL encoder?
+      try {
+        reply(req.id, { available: await probeEncoder64() });
+      } catch (err) {
+        fail(req.id, String(err));
+      }
+      return;
+    }
+    case 'setEncoder64Allowed': {
+      setEncoder64Allowed(req.allowed);
+      reply(req.id, {});
+      return;
+    }
     case 'calibrate': {
       // measure this machine's lossless effort-7 throughput once per export,
       // so encodeSource can pick an effort that stays within the time budget
@@ -331,7 +344,7 @@ async function handle(req: Request): Promise<void> {
         await encodeJxl(img, { lossless: true, quality: 100, effort: 7 });
         const sec = (performance.now() - t0) / 1000;
         mpPerSecAtEffort7 = (768 * 768 / 1e6) / Math.max(sec, 0.001);
-        resetEncoderModule();
+        releaseEncoderMemory();
         reply(req.id, { mpPerSecAtEffort7, seconds: sec });
       } catch (err) {
         fail(req.id, String(err));
@@ -340,11 +353,16 @@ async function handle(req: Request): Promise<void> {
     }
     case 'encodeSource': {
       try {
-        const { image: rawImg, sourceWidth, sourceHeight } = await decodeSource(req.fileName, req.raw, MAX_ENCODE_LONG_EDGE);
+        // decode at FULL resolution — the encode pixel budget is applied at
+        // encode time (encodeWithFallback), not by downscaling the decode
+        const { image: rawImg, sourceWidth, sourceHeight } = await decodeSource(req.fileName, req.raw);
         // pick the highest effort whose predicted time fits the budget on
-        // this machine (falls back to the plain cap if never calibrated)
+        // this machine, predicted at the pixel count actually encoded (after
+        // the active encode budget is applied); falls back to the plain
+        // cap if never calibrated
+        const effPx = Math.min(rawImg.width * rawImg.height, await maxEncodePixels());
         const opts = mpPerSecAtEffort7 > 0
-          ? { ...req.options, effort: pickEffortForTimeBudget(rawImg.width * rawImg.height, mpPerSecAtEffort7, ENCODE_TIME_BUDGET_SEC, req.options.effort) }
+          ? { ...req.options, effort: pickEffortForTimeBudget(effPx, mpPerSecAtEffort7, ENCODE_TIME_BUDGET_SEC, req.options.effort) }
           : req.options;
         const { buffer, downscaledTo: shrunk, lossy } = await encodeWithFallback(rawImg, opts);
         const downscaledTo = shrunk ?? (sourceWidth !== rawImg.width || sourceHeight !== rawImg.height
@@ -352,7 +370,7 @@ async function handle(req: Request): Promise<void> {
           : undefined);
         // the effort actually used
         const effort = buildEncodeAttempts(rawImg, opts)[0].effort;
-        reply(req.id, { buffer, downscaledTo, effort, lossy }, [buffer]);
+        reply(req.id, { buffer, downscaledTo, effort, lossy, encoder64: has64BitEncoder() }, [buffer]);
       } catch (err) {
         fail(req.id, String(err));
       }
@@ -412,14 +430,16 @@ async function handle(req: Request): Promise<void> {
       return;
     }
     case 'resetEncoder': {
-      // Release the encoder module (and its grown WASM memory) so repeated
-      // encodes in this worker do not accumulate towards the 2 GB cap.
-      resetEncoderModule();
+      // Release encoder memory between encodes: the 32-bit module (2 GB cap)
+      // is dropped so repeated encodes keep headroom; a healthy 64-bit module
+      // is kept — re-instantiating it right after a large encode can OOM while
+      // the old multi-GB heap is not yet garbage-collected.
+      releaseEncoderMemory();
       reply(req.id, {});
       return;
     }
     case 'clear': {
-      resetEncoderModule();
+      releaseEncoderMemory();
       for (const state of store.values()) {
         if (state.kind === 'pkg' && state.key) zeroize(state.key);
       }

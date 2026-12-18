@@ -48,6 +48,8 @@ type Request =
   | { id: number; type: 'buildPackage'; images: PackageImageInput[]; password: Uint8Array; thumbnail?: ArrayBuffer }
   | { id: number; type: 'resetEncoder' }
   | { id: number; type: 'setNativeJxl'; enabled: boolean }
+  | { id: number; type: 'probeEncoder64' }
+  | { id: number; type: 'setEncoder64Allowed'; allowed: boolean }
   | { id: number; type: 'calibrate' };
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -173,7 +175,7 @@ export class WorkerClient {
     return this.call({ type: 'decodeAndPng', buffer, codec, fileName }, transfer ? [buffer] : undefined);
   }
 
-  encodeSource(fileName: string, raw: ArrayBuffer, options: JxlEncodeOptions): Promise<{ buffer: ArrayBuffer; downscaledTo?: { width: number; height: number }; effort?: number; lossy?: boolean }> {
+  encodeSource(fileName: string, raw: ArrayBuffer, options: JxlEncodeOptions): Promise<{ buffer: ArrayBuffer; downscaledTo?: { width: number; height: number }; effort?: number; lossy?: boolean; encoder64?: boolean }> {
     // transfer (move, not clone) the source bytes into the worker — for 8K
     // PNGs that buffer is 100+ MB and cloning it would double peak memory
     return this.call({ type: 'encodeSource', fileName, raw, options }, [raw]);
@@ -210,6 +212,16 @@ export class WorkerClient {
   /** Enable/disable the native browser JXL decoder inside this worker (Settings). */
   setNativeJxl(enabled: boolean): Promise<void> {
     return this.call({ type: 'setNativeJxl', enabled });
+  }
+
+  /** Ask the worker whether the shipped 64-bit (memory64) JXL encoder loads here. */
+  probeEncoder64(): Promise<{ available: boolean }> {
+    return this.call({ type: 'probeEncoder64' });
+  }
+
+  /** Force-allow/disable the 64-bit encoder inside this worker (Settings toggle). */
+  setEncoder64Allowed(allowed: boolean): Promise<void> {
+    return this.call({ type: 'setEncoder64Allowed', allowed });
   }
 
   calibrate(): Promise<{ mpPerSecAtEffort7: number; seconds: number }> {

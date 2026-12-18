@@ -1,13 +1,14 @@
 /**
  * Settings view (File > Settings) — a full window like Encrypt/Export Set.
- * Two persisted toggles:
+ * Persisted toggles:
  *  - Enable WebGPU: off -> Canvas2D rendering (applied live by the main view)
  *  - Enable Browser Encoding: off -> JXL decode via WASM in all workers
+ *  - Enable 64-bit JXL encoder: off -> always the 32-bit (2 GB capped) encoder, even on memory64 browsers
  * Features that the startup probe found unavailable are greyed out.
  */
 import type { WorkerPool } from './worker-pool.js';
 import { getAppSettings, updateAppSettings, getFeatureAvailability } from './app-settings.js';
-import { setNativeJxlEnabled as setNativeJxlEnabledMain } from '../core/jxl.js';
+import { setNativeJxlEnabled as setNativeJxlEnabledMain, setEncoder64Allowed as setEncoder64AllowedMain, probeEncoder64 as probeEncoder64Main } from '../core/jxl.js';
 import { toast } from './password-dialog.js';
 import { perfLog } from './perflog.js';
 
@@ -17,6 +18,8 @@ export interface SettingsViewDeps {
   onBack: () => void;
   /** Called when the WebGPU toggle changes — the main view swaps the renderer live. */
   onWebGpuChanged: () => void;
+  /** Called when the 64-bit encoder toggle changes — views re-evaluate their encoder-dependent hints. */
+  onEncoder64Changed: () => void;
 }
 
 export class SettingsView {
@@ -26,6 +29,8 @@ export class SettingsView {
   private gpuRow: HTMLLabelElement;
   private bdecBox: HTMLInputElement;
   private bdecRow: HTMLLabelElement;
+  private enc64Box: HTMLInputElement;
+  private enc64Row: HTMLLabelElement;
 
   constructor(deps: SettingsViewDeps) {
     this.deps = deps;
@@ -47,6 +52,10 @@ export class SettingsView {
             <input type="checkbox" id="set-browserdecode" />
             <span>Enable Browser Encoding</span>
           </label>
+          <label class="setting-row settings-row" id="set-enable64-row" title="off = always use the 32-bit (2 GB capped) JXL encoder, even when this browser supports 64-bit WASM — for testing">
+            <input type="checkbox" id="set-enable64" />
+            <span>Enable 64-bit JXL encoder</span>
+          </label>
         </div>
       </div>`;
 
@@ -55,6 +64,8 @@ export class SettingsView {
     this.gpuRow = this.root.querySelector('#set-webgpu-row') as HTMLLabelElement;
     this.bdecBox = this.root.querySelector('#set-browserdecode') as HTMLInputElement;
     this.bdecRow = this.root.querySelector('#set-browserdecode-row') as HTMLLabelElement;
+    this.enc64Box = this.root.querySelector('#set-enable64') as HTMLInputElement;
+    this.enc64Row = this.root.querySelector('#set-enable64-row') as HTMLLabelElement;
 
     this.gpuBox.onchange = () => {
       updateAppSettings({ webgpu: this.gpuBox.checked });
@@ -69,6 +80,24 @@ export class SettingsView {
       this.deps.worker.setNativeJxlEnabled(this.bdecBox.checked);
       toast(this.bdecBox.checked ? 'Browser (native) JXL decoding enabled' : 'WASM JXL decoding enabled');
     };
+    this.enc64Box.onchange = () => {
+      const enabled = this.enc64Box.checked;
+      updateAppSettings({ enable64: enabled });
+      perfLog('settings', { enable64: enabled ? 1 : 0 });
+      // main-thread copy (estimate/UI) + every worker (actual encode path),
+      // then re-probe so the active encoder state is logged
+      setEncoder64AllowedMain(enabled);
+      // re-probe the main thread (has64BitEncoder is only true after a probe),
+      // then let views re-evaluate their encoder-dependent hints
+      void probeEncoder64Main().then((avail) => {
+        perfLog('encoder64', { main: avail ? 1 : 0, enabled: enabled ? 1 : 0 });
+        this.deps.onEncoder64Changed();
+      });
+      void this.deps.worker.setEncoder64Allowed(enabled).then(() => this.deps.worker.probeEncoder64()).then((avail) => {
+        perfLog('encoder64', { worker: avail ? 1 : 0, enabled: enabled ? 1 : 0 });
+      });
+      toast(enabled ? '64-bit JXL encoder enabled (if this browser supports it)' : '64-bit JXL encoder disabled — 32-bit (20 MP cap) in use');
+    };
     this.refresh();
   }
 
@@ -82,5 +111,10 @@ export class SettingsView {
     this.bdecBox.checked = s.browserDecode;
     this.bdecBox.disabled = !avail.nativeDecode;
     this.bdecRow.title = avail.nativeDecode ? "off = decode JXL via WASM instead of the browser's native decoder" : 'not supported in this browser';
+    this.enc64Box.checked = s.enable64;
+    this.enc64Box.disabled = !avail.memory64;
+    this.enc64Row.title = avail.memory64
+      ? 'off = always use the 32-bit (2 GB capped) JXL encoder, even though this browser supports 64-bit WASM — for testing'
+      : 'this browser has no 64-bit WASM support — the 32-bit encoder is always used';
   }
 }
