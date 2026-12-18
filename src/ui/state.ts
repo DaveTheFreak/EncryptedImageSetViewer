@@ -1,0 +1,26 @@
+/** Shared UI state types. */
+
+export interface PackageView {
+  id: string;
+  fileName: string;
+  status: 'locked' | 'open' | 'error';
+  count: number;
+  /** Display names, available once open. */
+  names: string[];
+  /** Original file names (with extension), available once open. */
+  fileNames?: string[];
+  /** Stored codec per entry (v4 packages; older ones are all 'jxl'), available once open. */
+  codecs?: string[];
+  /** Stored plaintext byte length per entry, available once open. */
+  byteLengths?: number[];
+  errorMessage?: string;
+  /** Loose .jxl wrapped into a read-only in-memory single-image package. */
+  readOnly?: boolean;
+  /** Original file size in bytes (for the store-worker memory reserve). */
+  size?: number;
+}
+
+export interface ViewerSelection {
+  packageId: string;
+  index: number;
+}

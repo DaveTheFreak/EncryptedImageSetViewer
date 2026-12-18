@@ -1,0 +1,729 @@
+/**
+ * App bootstrap: view switching (one root div per view, show/hide), the
+ * Files menu actions, import flow (picker + drag & drop), and the
+ * try-then-prompt password resolution across multiple packages.
+ * Passwords/keys/decrypted data are memory-only. The only thing persisted is
+ * the ENCRYPTED package bytes + small metadata (IndexedDB session savegame),
+ * so open sets can be restored locked on the next start — the password is
+ * still required to view them.
+ */
+import './styles.css';
+import { WorkerPool } from './worker-pool.js';
+import { MainView } from './main-view.js';
+import { EncryptView } from './encrypt-view.js';
+import { ExportSetView } from './export-set-view.js';
+import { SettingsView } from './settings-view.js';
+import { promptPassword, toast } from './password-dialog.js';
+import { perfLog, getPerfLog, getPerfLogText, isDevMode } from './perflog.js';
+import { isBrowserDecodeEnabled, setFeatureAvailability } from './app-settings.js';
+import { setNativeJxlEnabled, probeNativeJxlDecode } from '../core/jxl.js';
+import { detectWebGpuAvailable } from './renderer.js';
+import { Password } from '../core/kdf.js';
+import { SessionStore } from '../core/session.js';
+import { savePackageBlob, putMeta, getAllPackages, deletePackage } from '../core/session-store.js';
+import type { PackageView } from './state.js';
+
+const app = document.getElementById('app');
+if (!app) throw new Error('missing #app root');
+
+const worker = new WorkerPool();
+// Dev-only debug handles (?dev=1, i.e. Start Dev.bat). The pool can decrypt
+// entries, so these must NOT be reachable in the shipping build — the
+// shippable Start.bat serves the app without the parameter.
+if (isDevMode()) {
+  (window as unknown as { __pool: WorkerPool }).__pool = worker;
+  (window as unknown as { __perflog: typeof getPerfLog }).__perflog = getPerfLog;
+  (window as unknown as { __perflogText: typeof getPerfLogText }).__perflogText = getPerfLogText;
+}
+
+// Dev-mode perf overlay (only with ?dev=1, i.e. Start Dev.bat): a small
+// always-on-top readout of the most recent nav/decode timings, so a manual
+// dev run shows at a glance whether navigation or decoding is slow — no
+// devtools needed. Shippable Start.bat never shows this.
+if (isDevMode()) {
+  const el = document.createElement('div');
+  el.id = 'dev-perf-overlay';
+  el.style.cssText = 'position:fixed;right:8px;bottom:8px;z-index:99999;font:11px/1.5 monospace;background:rgba(0,0,0,.75);color:#7f7;padding:6px 8px;border-radius:6px;pointer-events:none;white-space:pre;max-width:46vw;';
+  document.body.appendChild(el);
+  setInterval(() => {
+    const log = getPerfLog();
+    const navs = log.filter((e) => e.ev === 'nav').slice(-3);
+    const decs = log.filter((e) => e.ev === 'decode').slice(-3);
+    el.textContent =
+      'nav:  ' + (navs.map((n) => `hit=${n.hit} tot=${n.total}ms r=${n.render}ms ${n.kind}`).join(' | ') || '-') + '\n' +
+      'dec:  ' + (decs.map((d) => `${d.ms}ms be=${d.backend} ${d.w}x${d.h}`).join(' | ') || '-');
+  }, 500);
+}
+perfLog('startup', {
+  cores: navigator.hardwareConcurrency || 0,
+  deviceMemoryGB: (navigator as Navigator & { deviceMemory?: number }).deviceMemory || 0,
+  workers: worker.size,
+  computeWorkers: worker.computeCount,
+  secureContext: typeof isSecureContext !== 'undefined' && isSecureContext ? 1 : 0,
+  crossOriginIsolated: typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated ? 1 : 0,
+  hasGpu: typeof navigator !== 'undefined' && 'gpu' in navigator && !!navigator.gpu ? 1 : 0,
+  ua: navigator.userAgent.slice(0, 100),
+  platform: navigator.platform ?? '',
+  dpr: window.devicePixelRatio || 0,
+  screenW: window.screen?.width ?? 0,
+  screenH: window.screen?.height ?? 0,
+  browserDecode: isBrowserDecodeEnabled() ? 1 : 0,
+});
+// apply the persisted Settings toggles: native JXL decode in every worker + main thread
+setNativeJxlEnabled(isBrowserDecodeEnabled());
+worker.setNativeJxlEnabled(isBrowserDecodeEnabled());
+
+// startup feature detection: grey out Settings checkboxes for features this
+// browser/device can't do (WebGPU adapter, native JXL decode)
+void (async () => {
+  const [webgpu, nativeDecode] = await Promise.all([detectWebGpuAvailable(), probeNativeJxlDecode()]);
+  setFeatureAvailability({ webgpu, nativeDecode });
+  perfLog('feature-availability', { webgpu: webgpu ? 1 : 0, nativeDecode: nativeDecode ? 1 : 0 });
+})();
+
+/**
+ * Worker crash recovery. A dead compute worker is swapped out by the pool and
+ * the failed decode is retried once, so only a toast is needed. A dead STORE
+ * worker loses all keys and package bytes — recover by re-importing the
+ * encrypted blobs from the session savegame (they are the only copy) and
+ * locking every set again; resolvePasswords() then re-tries the session
+ * passwords and prompts for any that are missing.
+ */
+worker.onCrash = (kind, message) => {
+  perfLog('worker-crash', { kind, message: message.slice(0, 160) });
+  if (kind === 'compute') {
+    toast(`A worker hiccup was recovered automatically (${message})`);
+    return;
+  }
+  void recoverStoreCrash(message);
+};
+
+async function recoverStoreCrash(message: string): Promise<void> {
+  toast(`Processing worker crashed (${message}) — recovering, sets will need their password again`);
+  let saved: Awaited<ReturnType<typeof getAllPackages>> = [];
+  try {
+    saved = await getAllPackages();
+  } catch { /* savegame unreadable: drop everything below */ }
+  const byFp = new Map(saved.map((s) => [s.fingerprint, s]));
+  for (const pkg of packages) {
+    const fp = packageFingerprints.get(pkg.id);
+    const rec = fp ? byFp.get(fp) : undefined;
+    if (rec && rec.blob) {
+      try {
+        const res = await worker.importPackage(pkg.id, rec.blob.slice(0));
+        pkg.status = 'locked';
+        pkg.count = res.count;
+        pkg.names = [];
+        pkg.fileNames = undefined;
+        continue;
+      } catch { /* fall through to removal */ }
+    }
+    // no recoverable blob (e.g. loose .jxl, in-memory only): drop the set
+    await worker.removePackage(pkg.id).catch(() => undefined);
+    await deletePackage(fp ?? '').catch(() => undefined);
+    pkg.status = 'error';
+    pkg.errorMessage = 'Lost after a worker crash — re-import the file';
+  }
+  openPasswords.clear(); // derived keys died with the old store worker
+  mainView.renderPackageList();
+  await resolvePasswords();
+  mainView.renderPackageList();
+}
+
+const session = new SessionStore();
+
+/**
+ * Thumbnail choice per package fingerprint (sha256 of the encrypted bytes —
+ * not sensitive). The package format stores only the thumbnail image, not
+ * which entry it came from, so the chosen index is remembered here at export
+ * time and applied when the file is imported later.
+ */
+const THUMB_KEY = 'jxlp-thumb-v1';
+function readThumbMap(): Record<string, number> {
+  try {
+    return JSON.parse(localStorage.getItem(THUMB_KEY) || '{}') as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+function rememberThumb(fp: string, index: number): void {
+  try {
+    const m = readThumbMap();
+    m[fp] = index;
+    localStorage.setItem(THUMB_KEY, JSON.stringify(m));
+  } catch { /* storage blocked: thumbnail falls back to first image */ }
+}
+const packages: PackageView[] = [];
+let packageSeq = 0;
+let activeView: 'main' | 'encrypt' | 'export' | 'settings' = 'main';
+/** sha256 of file bytes -> packageId, so identical files are not listed twice. */
+const fingerprints = new Map<string, string>();
+/** packageId -> sha256, for session-record updates/removal. */
+const packageFingerprints = new Map<string, string>();
+/** packageId -> password bytes that opened it (memory only, for Edit Set password reuse). */
+const openPasswords = new Map<string, Uint8Array>();
+/** Set during startup restore: the set that was selected last session. */
+let pendingSelectedId: string | null = null;
+
+/** Persist metadata (count/position/selection) for a package — never the blob again. Debounced: rapid navigation coalesces into one write. */
+const metaTimers = new Map<string, ReturnType<typeof setTimeout>>();
+function persistMeta(pkg: PackageView): void {
+  const fp = packageFingerprints.get(pkg.id);
+  if (!fp) return;
+  const prev = metaTimers.get(pkg.id);
+  if (prev) clearTimeout(prev);
+  metaTimers.set(pkg.id, setTimeout(() => {
+    metaTimers.delete(pkg.id);
+    void putMeta({
+      fingerprint: fp,
+      fileName: pkg.fileName,
+      count: pkg.count,
+      lastIndex: mainView.getLastIndex(pkg.id),
+      selected: mainView.isSelected(pkg.id),
+      savedAt: Date.now(),
+      thumbIndex: thumbIndexByPkg.get(pkg.id),
+      size: sizesByPkg.get(pkg.id),
+    });
+  }, 250));
+}
+
+let mainView: MainView;
+let encryptView: EncryptView;
+let exportSetView: ExportSetView;
+let settingsView: SettingsView;
+let filePicker: HTMLInputElement;
+
+// flush pending savegame metadata writes before the tab closes, and when
+// served by the shippable local server (Start.bat) tell it to shut down.
+// The server waits a few seconds and cancels if a new page load arrives,
+// so a plain reload does not kill it. Sent on both pagehide and beforeunload
+// because browsers differ in which one fires on tab close.
+const shutdownBeacon = () => {
+  if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') {
+    try {
+      navigator.sendBeacon('/__shutdown');
+    } catch { /* not the shippable server: ignore */ }
+  }
+};
+window.addEventListener('pagehide', shutdownBeacon);
+window.addEventListener('beforeunload', shutdownBeacon);
+window.addEventListener('pagehide', () => {
+  for (const [id, timer] of metaTimers) {
+    clearTimeout(timer);
+    metaTimers.delete(id);
+    const pkg = packages.find((p) => p.id === id);
+    if (pkg) {
+      const fp = packageFingerprints.get(id);
+      if (fp) {
+        void putMeta({
+          fingerprint: fp,
+          fileName: pkg.fileName,
+          count: pkg.count,
+          lastIndex: mainView.getLastIndex(id),
+          selected: mainView.isSelected(id),
+          savedAt: Date.now(),
+          thumbIndex: thumbIndexByPkg.get(id),
+          size: sizesByPkg.get(id),
+        });
+      }
+    }
+  }
+});
+
+function showView(name: 'main' | 'encrypt' | 'export' | 'settings'): void {
+  activeView = name;
+  mainView.root.classList.toggle('hidden', name !== 'main');
+  encryptView.root.classList.toggle('hidden', name !== 'encrypt');
+  exportSetView.root.classList.toggle('hidden', name !== 'export');
+  settingsView.root.classList.toggle('hidden', name !== 'settings');
+  if (name === 'main') mainView.resumePrefetch();
+  if (name === 'settings') settingsView.refresh();
+}
+
+/** Import .jxlp packages and loose .jxl files, then resolve passwords. fileHandles maps file name -> FileSystemFileHandle when the browser provided one. */
+async function importFiles(files: File[], fileHandles?: Map<string, unknown>): Promise<void> {
+  const fresh: PackageView[] = [];
+  for (const file of files) {
+    const lower = file.name.toLowerCase();
+    if (!lower.endsWith('.jxlp') && !lower.endsWith('.jxl')) {
+      toast(`Skipped "${file.name}" (not a .jxlp or .jxl file)`);
+      continue;
+    }
+    const raw = await file.arrayBuffer();
+    // dedupe: an identical file (same content) is never added twice
+    const { hex: fp } = await worker.fingerprint(raw);
+    if (fingerprints.has(fp)) {
+      toast(`"${file.name}" is already in the list`);
+      continue;
+    }
+    const id = `pkg-${++packageSeq}`;
+    fingerprints.set(fp, id);
+    packageFingerprints.set(id, fp);
+    if (lower.endsWith('.jxlp')) {
+      try {
+        const res = await worker.importPackage(id, raw);
+        const pkg: PackageView = { id, fileName: file.name, status: 'locked', count: res.count, names: [], size: file.size };
+        packages.push(pkg);
+        fresh.push(pkg);
+        const handle = fileHandles?.get(file.name);
+        if (handle) handles.set(id, handle);
+        // session savegame: encrypted bytes only — password is still required later
+        if (await savePackageBlob(fp, raw, handle)) {
+          const savedThumb = Math.min(readThumbMap()[fp] ?? 0, Math.max(0, res.count - 1));
+          if (savedThumb > 0) thumbIndexByPkg.set(id, savedThumb);
+          await putMeta({ fingerprint: fp, fileName: file.name, count: res.count, lastIndex: 0, selected: false, savedAt: Date.now(), size: file.size, thumbIndex: savedThumb });
+        } else {
+          toast(`Could not save "${file.name}" to this browser's session — keep the .jxlp file, the set will not be restored on next start`, 6000);
+        }
+      } catch (err) {
+        const e = err as Error & { code?: string };
+        if (e.code === 'malformed') {
+          packages.push({ id, fileName: file.name, status: 'error', count: 0, names: [], errorMessage: 'Malformed package', size: file.size });
+          toast(`"${file.name}" is corrupt — malformed package`);
+        } else {
+          packages.push({ id, fileName: file.name, status: 'error', count: 0, names: [], errorMessage: e.message, size: file.size });
+        }
+      }
+    } else {
+      // loose JXL: wrap into an in-memory read-only single-image package
+      await worker.wrapLoose(id, raw);
+      packages.push({ id, fileName: file.name, status: 'open', count: 1, names: [file.name], readOnly: true, size: raw.byteLength });
+      fresh.push(packages[packages.length - 1]);
+    }
+  }
+  mainView.renderPackageList();
+  await resolvePasswords();
+  mainView.renderPackageList();
+  // auto-select the first newly opened package (selectOnly also records the
+  // selection so the savegame restores this set as the selected one)
+  const firstOpen = fresh.find((p) => p.status === 'open');
+  if (firstOpen) {
+    mainView.selectOnly(firstOpen);
+  }
+}
+
+/**
+ * Try-then-prompt flow: every session password is tried against all locked
+ * packages; each newly entered password is tried against all still-locked
+ * ones; packages that fail get a brief "wrong password, skipped" indicator.
+ * Cancelled packages stay listed but locked. Corrupt packages never prompt.
+ */
+async function resolvePasswords(): Promise<void> {
+  const tryAll = async (pw: Password): Promise<void> => {
+    // unlock the set that should be displayed FIRST, so its Argon2id does not
+    // queue behind every other set's (the store worker is a single thread and
+    // the display decode also needs it) — then yield between packages so the
+    // worker can interleave other requests
+    const ordered = [...packages].sort((a, b) => (b.id === pendingSelectedId ? 1 : 0) - (a.id === pendingSelectedId ? 1 : 0));
+    for (const pkg of ordered) {
+      if (pkg.status !== 'locked') continue;
+      try {
+        const res = await worker.tryPassword(pkg.id, pw.bytes);
+        await new Promise((r) => setTimeout(r, 0));
+        pkg.status = 'open';
+        pkg.count = res.entries.length;
+        pkg.names = res.entries.map((e) => e.name);
+        pkg.fileNames = res.entries.map((e) => e.fileName);
+        pkg.codecs = res.entries.map((e) => e.codec);
+        pkg.byteLengths = res.entries.map((e) => e.byteLength);
+        openPasswords.set(pkg.id, new Uint8Array(pw.bytes));
+        persistMeta(pkg);
+        if (pkg.id === pendingSelectedId) {
+          pendingSelectedId = null;
+          mainView.selectOnly(pkg); // restore selection + last viewed image
+        }
+      } catch (err) {
+        const e = err as Error & { code?: string };
+        if (e.code === 'auth') {
+          mainView.flashWrongPassword(pkg);
+        } else if (e.code === 'malformed') {
+          pkg.status = 'error';
+          pkg.errorMessage = 'Malformed package';
+        }
+      }
+    }
+  };
+
+  for (const pw of session.getPasswords()) {
+    await tryAll(pw);
+  }
+
+  for (;;) {
+    const locked = packages.filter((p) => p.status === 'locked');
+    if (locked.length === 0) break;
+    const input = await promptPassword(
+      locked.length === 1 ? `Password for "${locked[0].fileName}"` : `Password for ${locked.length} locked packages`,
+    );
+    if (input === null) break; // cancelled ones stay locked
+    const pw = new Password(input);
+    session.addPassword(pw);
+    await tryAll(pw);
+  }
+  mainView.renderPackageList();
+}
+
+/** Unlock a single locked package clicked in the overview. */
+async function unlockPackage(pkg: PackageView): Promise<void> {
+  for (const pw of session.getPasswords()) {
+    if (pkg.status !== 'locked') return;
+    try {
+      const res = await worker.tryPassword(pkg.id, pw.bytes);
+      pkg.status = 'open';
+      pkg.count = res.entries.length;
+      pkg.names = res.entries.map((e) => e.name);
+      pkg.fileNames = res.entries.map((e) => e.fileName);
+      pkg.codecs = res.entries.map((e) => e.codec);
+      pkg.byteLengths = res.entries.map((e) => e.byteLength);
+      persistMeta(pkg);
+      mainView.renderPackageList();
+      if (pkg.id === pendingSelectedId) {
+        pendingSelectedId = null;
+        mainView.selectOnly(pkg); // restores selection + last viewed image
+      } else {
+        await mainView.showPackage(pkg);
+      }
+      return;
+    } catch (err) {
+      const e = err as Error & { code?: string };
+      if (e.code === 'malformed') {
+        pkg.status = 'error';
+        pkg.errorMessage = 'Malformed package';
+        mainView.renderPackageList();
+        return;
+      }
+      // auth failure: keep locked, fall through to prompt
+    }
+  }
+  const input = await promptPassword(`Password for "${pkg.fileName}"`);
+  if (input === null) return;
+  const pw = new Password(input);
+  session.addPassword(pw);
+  try {
+    const res = await worker.tryPassword(pkg.id, pw.bytes);
+    pkg.status = 'open';
+    pkg.count = res.entries.length;
+    pkg.names = res.entries.map((e) => e.name);
+    pkg.fileNames = res.entries.map((e) => e.fileName);
+    pkg.codecs = res.entries.map((e) => e.codec);
+    pkg.byteLengths = res.entries.map((e) => e.byteLength);
+    persistMeta(pkg);
+    mainView.renderPackageList();
+    if (pkg.id === pendingSelectedId) {
+      pendingSelectedId = null;
+      mainView.selectOnly(pkg);
+    } else {
+      await mainView.showPackage(pkg);
+    }
+  } catch (err) {
+    const e = err as Error & { code?: string };
+    if (e.code === 'malformed') {
+      pkg.status = 'error';
+      pkg.errorMessage = 'Malformed package';
+    } else {
+      mainView.flashWrongPassword(pkg);
+    }
+    mainView.renderPackageList();
+  }
+}
+
+/** Remove a set from the current list and wipe its data from memory. */
+async function removePackage(pkg: PackageView): Promise<void> {
+  const idx = packages.indexOf(pkg);
+  if (idx < 0) return;
+  packages.splice(idx, 1);
+  for (const [fp, id] of fingerprints) {
+    if (id === pkg.id) {
+      fingerprints.delete(fp); // re-import becomes possible again
+      void deletePackage(fp); // also drop from the session savegame
+    }
+  }
+  packageFingerprints.delete(pkg.id);
+  openPasswords.delete(pkg.id);
+  handles.delete(pkg.id);
+  sizesByPkg.delete(pkg.id);
+  await worker.removePackage(pkg.id); // zeroizes the key, drops package bytes
+  mainView.removePackageData(pkg.id); // purges viewer cache + remembered position
+  mainView.renderPackageList();
+  toast(`Removed "${pkg.fileName}"`);
+}
+
+/** packageId -> index of the entry the stored thumbnail was made from. */
+const thumbIndexByPkg = new Map<string, number>();
+/** packageId -> FileSystemFileHandle of the original file (when the browser API provided one). */
+const handles = new Map<string, unknown>();
+
+const JXLP_TYPE = [{ description: 'JXL Package', accept: { 'application/octet-stream': ['.jxlp'] } }];
+/** packageId -> original file size in bytes (for Refresh mismatch warnings). */
+const sizesByPkg = new Map<string, number>();
+
+/**
+ * Re-read the original .jxlp from disk (picker opens at the remembered file
+ * name) and hot-swap the loaded package. Called from the context-menu Refresh.
+ */
+async function refreshPackage(pkg: PackageView): Promise<void> {
+  // best path: we kept the original file's handle -> re-read that exact file
+  const handle = handles.get(pkg.id) as { getFile: () => Promise<File>; queryPermission?: (o: unknown) => Promise<string>; requestPermission?: (o: unknown) => Promise<string> } | undefined;
+  if (handle) {
+    try {
+      if (handle.queryPermission && (await handle.queryPermission({ mode: 'read' })) !== 'granted') {
+        if (!handle.requestPermission || (await handle.requestPermission({ mode: 'read' })) !== 'granted') return;
+      }
+      await refreshPackageFromFile(pkg, await handle.getFile());
+      return;
+    } catch {
+      handles.delete(pkg.id); // stale handle -> fall through to picker
+    }
+  }
+  const w = window as unknown as { showOpenFilePicker?: (opts: unknown) => Promise<unknown[]> };
+  if (w.showOpenFilePicker) {
+    let handles: unknown[];
+    try {
+      handles = await w.showOpenFilePicker({ suggestedName: pkg.fileName, types: JXLP_TYPE, multiple: false });
+    } catch {
+      return; // cancelled
+    }
+    const h = handles[0] as { getFile: () => Promise<File> } | undefined;
+    if (!h) return;
+    const file = await h.getFile();
+    await refreshPackageFromFile(pkg, file);
+    return;
+  }
+  // Fallback for browsers without the File System Access API (e.g. some Brave
+  // configs): plain file input, re-pick the same .jxlp and it hot-swaps.
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.jxlp';
+  input.className = 'hidden';
+  input.addEventListener('change', () => {
+    const f = input.files?.[0];
+    if (f) void refreshPackageFromFile(pkg, f);
+    input.remove();
+  });
+  document.body.append(input);
+  input.click();
+  toast(`Pick "${pkg.fileName}" again to refresh it`);
+}
+
+async function refreshPackageFromFile(pkg: PackageView, file: File): Promise<void> {
+  if (file.name !== pkg.fileName) {
+    toast(`"${file.name}" does not match "${pkg.fileName}" — use Import for a different file`);
+    return;
+  }
+  const recordedSize = sizesByPkg.get(pkg.id);
+  if (recordedSize !== undefined && file.size !== recordedSize) {
+    toast(`Warning: picked file is ${(file.size / 1024).toFixed(0)} KB but the recorded "${pkg.fileName}" was ${(recordedSize / 1024).toFixed(0)} KB — possible wrong folder`);
+  }
+  const raw = await file.arrayBuffer();
+  const { hex: newFp } = await worker.fingerprint(raw);
+  if (newFp === packageFingerprints.get(pkg.id)) {
+    toast(`"${pkg.fileName}" is already up to date`);
+    return;
+  }
+  await replacePackageWithBytes(pkg, raw, thumbIndexByPkg.get(pkg.id) ?? 0);
+  toast(`Refreshed "${pkg.fileName}" from disk`);
+}
+
+/**
+ * Hot-swap the loaded package with new bytes: stays open with the same
+ * password and position, caches purged, savegame record replaced.
+ */
+async function replacePackageWithBytes(pkg: PackageView, buffer: ArrayBuffer, thumbIndex: number): Promise<void> {
+  const oldFp = packageFingerprints.get(pkg.id) ?? null;
+  const pwBytes = openPasswords.get(pkg.id) ?? null;
+  const wasSelected = mainView.isSelected(pkg.id);
+  const lastIndex = mainView.getLastIndex(pkg.id);
+  const idx = packages.indexOf(pkg);
+  const { hex: newFp } = await worker.fingerprint(buffer);
+  mainView.removePackageData(pkg.id);
+  await worker.removePackage(pkg.id);
+  if (idx >= 0) packages.splice(idx, 1);
+  fingerprints.delete(oldFp ?? '');
+  packageFingerprints.delete(pkg.id);
+  openPasswords.delete(pkg.id);
+  if (oldFp) await deletePackage(oldFp); // drop the old savegame record
+  const id = pkg.id;
+  const handle = handles.get(id);
+  sizesByPkg.set(id, buffer.byteLength);
+  fingerprints.set(newFp, id);
+  packageFingerprints.set(id, newFp);
+  const res = await worker.importPackage(id, buffer);
+  const npkg: PackageView = { id, fileName: pkg.fileName, status: 'locked', count: res.count, names: [], size: buffer.byteLength };
+  if (idx >= 0) packages.splice(idx, 0, npkg);
+  else packages.push(npkg);
+  await savePackageBlob(newFp, buffer, handle);
+  if (pwBytes) {
+    try {
+      const opened = await worker.tryPassword(id, pwBytes);
+      npkg.status = 'open';
+      npkg.count = opened.entries.length;
+      npkg.names = opened.entries.map((e) => e.name);
+      npkg.fileNames = opened.entries.map((e) => e.fileName);
+      npkg.codecs = opened.entries.map((e) => e.codec);
+      npkg.byteLengths = opened.entries.map((e) => e.byteLength);
+      await putMeta({ fingerprint: newFp, fileName: npkg.fileName, count: npkg.count, lastIndex, selected: wasSelected, savedAt: Date.now(), thumbIndex, size: buffer.byteLength });
+    } catch {
+      /* fall back to locked; user re-enters password */
+    }
+  }
+  thumbIndexByPkg.set(id, thumbIndex);
+  mainView.setLastIndex(id, Math.min(lastIndex, Math.max(0, npkg.count - 1)));
+  mainView.renderPackageList();
+  if (wasSelected && npkg.status === 'open') await mainView.showPackage(npkg);
+  toast(`Updated "${pkg.fileName}" — set reloaded`);
+}
+
+function setupFilePicker(): void {
+  filePicker = document.createElement('input');
+  filePicker.type = 'file';
+  filePicker.multiple = true;
+  filePicker.accept = '.jxlp,.jxl';
+  filePicker.className = 'hidden';
+  filePicker.addEventListener('change', () => {
+    if (filePicker.files) void importFiles(Array.from(filePicker.files));
+    filePicker.value = '';
+  });
+  document.body.append(filePicker);
+}
+
+function setupDrop(): void {
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    if (activeView !== 'main') return;
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      // keep file handles when the browser provides them (drag&drop exposes them)
+      const handlesByName = new Map<string, unknown>();
+      for (const item of Array.from(e.dataTransfer?.items ?? [])) {
+        const h = (item as unknown as { getAsFileSystemHandle?: () => unknown }).getAsFileSystemHandle?.();
+        const f = item.getAsFile();
+        if (h && f) handlesByName.set(f.name, h);
+      }
+      void importFiles(Array.from(files), handlesByName.size > 0 ? handlesByName : undefined);
+    }
+  });
+}
+
+/** Import via the File System Access API when available (keeps handles to the original files), else the plain input. Under automation (navigator.webdriver) the plain input is used so tests can drive the chooser. */
+async function openFilesWithHandles(): Promise<void> {
+  const w = window as unknown as { showOpenFilePicker?: (opts: unknown) => Promise<unknown[]> };
+  if (!w.showOpenFilePicker || navigator.webdriver) {
+    filePicker.click();
+    return;
+  }
+  let picked: unknown[];
+  try {
+    picked = await w.showOpenFilePicker({ multiple: true, types: [{ description: 'JXL Package / JXL image', accept: { 'application/octet-stream': ['.jxlp', '.jxl'] } }] });
+  } catch {
+    return; // cancelled
+  }
+  const files: File[] = [];
+  const handlesByName = new Map<string, unknown>();
+  for (const h of picked) {
+    const handle = h as { getFile: () => Promise<File> };
+    const f = await handle.getFile();
+    files.push(f);
+    handlesByName.set(f.name, h);
+  }
+  if (files.length > 0) await importFiles(files, handlesByName);
+}
+
+mainView = new MainView({
+  worker,
+  packages,
+  isActive: () => activeView === 'main',
+  onOpenFiles: () => void openFilesWithHandles(),
+  onEncrypt: () => {
+    encryptView.reset(); // never carry a previous selection into a new export
+    showView('encrypt');
+  },
+  onEditSet: (pkg) => {
+    encryptView.openForEdit({ packageId: pkg.id, fileName: pkg.fileName, count: pkg.count, names: pkg.names, fileNames: pkg.fileNames, codecs: pkg.codecs, byteLengths: pkg.byteLengths, thumbIndex: thumbIndexByPkg.get(pkg.id) ?? 0 });
+    showView('encrypt');
+  },
+  onRefreshPackage: (pkg) => void refreshPackage(pkg),
+  onExport: () => {
+    exportSetView.reset();
+    showView('export');
+  },
+  onSettings: () => showView('settings'),
+  onSelectPackage: (pkg) => persistMeta(pkg),
+  onImageShown: (pkgId) => {
+    const pkg = packages.find((p) => p.id === pkgId);
+    if (pkg) persistMeta(pkg);
+  },
+  onUnlockPackage: (pkg) => void unlockPackage(pkg),
+  onRemovePackage: (pkg) => void removePackage(pkg),
+  onExportPackages: (pkgs) => {
+    showView('export');
+    exportSetView.loadPackages(pkgs);
+  },
+});
+
+encryptView = new EncryptView({
+  worker,
+  isActive: () => activeView === 'encrypt',
+  onBack: () => showView('main'),
+  getEditPassword: (packageId) => {
+    const pw = openPasswords.get(packageId);
+    return pw ? new Uint8Array(pw) : null;
+  },
+  onPackageExported: (buffer, thumbIndex) => {
+    void worker.fingerprint(buffer).then(({ hex }) => rememberThumb(hex, thumbIndex)).catch(() => undefined);
+  },
+});
+
+exportSetView = new ExportSetView({
+  worker,
+  isActive: () => activeView === 'export',
+  onBack: () => showView('main'),
+});
+
+settingsView = new SettingsView({
+  worker,
+  isActive: () => activeView === 'settings',
+  onBack: () => showView('main'),
+  onWebGpuChanged: () => void mainView.applyRendererPreference(),
+});
+
+
+/**
+ * Restore the previous session: every saved package comes back as a LOCKED
+ * entry (encrypted bytes were persisted, but the password was not — the user
+ * enters it again on click). The last viewed image and the selected set are
+ * remembered and applied once that set is unlocked.
+ */
+async function restoreSession(): Promise<void> {
+  const saved = (await getAllPackages()).sort((a, b) => a.meta.savedAt - b.meta.savedAt);
+  perfLog('session-restore', { saved: saved.length, bytes: saved.reduce((s, r) => s + (r.blob?.byteLength ?? 0), 0) });
+  for (const { fingerprint: fp, meta, blob, handle } of saved) {
+    if (fingerprints.has(fp)) continue;
+    const id = `pkg-${++packageSeq}`;
+    fingerprints.set(fp, id);
+    packageFingerprints.set(id, fp);
+    if (handle) handles.set(id, handle);
+    if (typeof meta.size === 'number') sizesByPkg.set(id, meta.size);
+    try {
+      const res = await worker.importPackage(id, blob);
+      const pkg: PackageView = { id, fileName: meta.fileName, status: 'locked', count: res.count, names: [], size: meta.size };
+      packages.push(pkg);
+      mainView.setLastIndex(id, Math.min(meta.lastIndex, Math.max(0, res.count - 1)));
+      if (typeof meta.thumbIndex === 'number') thumbIndexByPkg.set(id, meta.thumbIndex);
+      if (meta.selected) {
+        pendingSelectedId = id;
+        mainView.markSelected(id);
+      }
+    } catch {
+      await deletePackage(fp); // unreadable record: drop it
+    }
+  }
+  mainView.renderPackageList();
+  // ask for the password right away instead of waiting for a click
+  await resolvePasswords();
+}
+
+app.append(mainView.root, encryptView.root, exportSetView.root, settingsView.root);
+setupFilePicker();
+setupDrop();
+showView('main');
+void restoreSession();
