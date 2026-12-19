@@ -1,5 +1,8 @@
 node_modules/
 dist/
+# the shipping folder must be self-contained (Start.bat serves ./dist as-is,
+# no build step) — only the dev build output above stays ignored
+!shipping/dist/
 
 *.jxlp
 *.log
