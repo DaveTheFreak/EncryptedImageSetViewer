@@ -20,10 +20,18 @@ export interface SessionMeta {
   lastIndex: number;
   selected: boolean;
   savedAt: number;
+  /** Creation/modification time of the source file at import (optional, absent in older records). */
+  createdAt?: number;
   /** v2 packages: which index entry the stored thumbnail was made from (optional, absent in older records). */
   thumbIndex?: number;
   /** Original file size in bytes — used to detect re-picking a different same-named file on Refresh. */
   size?: number;
+  /**
+   * "Current image as Thumbnail" savegame: base64 of nonce‖cipher, where the
+   * cipher is a tiny JXL of the last-viewed image encrypted with the set's OWN
+   * key — unlocks with the same password, deleted with the set's record.
+   */
+  curThumb?: string;
 }
 
 /** One shared connection for the whole session — opening IDB per write made navigation janky. */

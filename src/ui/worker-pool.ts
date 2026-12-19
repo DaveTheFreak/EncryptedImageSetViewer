@@ -268,4 +268,14 @@ export class WorkerPool {
   decryptThumbnailJxl(packageId: string): Promise<{ buffer: ArrayBuffer }> {
     return this.store.decryptThumbnail(packageId);
   }
+
+  /** Encode the shown entry as a tiny JXL and encrypt it with the set's own key (savegame thumbnail). */
+  saveCurrentThumb(packageId: string, entryIndex: number): Promise<{ nonce: ArrayBuffer; cipher: ArrayBuffer }> {
+    return this.store.saveCurrentThumb(packageId, entryIndex);
+  }
+
+  /** Decrypt + decode a persisted current-image thumbnail (needs the set unlocked). */
+  loadCurrentThumb(packageId: string, nonce: ArrayBuffer, cipher: ArrayBuffer): Promise<ImageResult> {
+    return this.store.loadCurrentThumb(packageId, nonce, cipher);
+  }
 }

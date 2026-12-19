@@ -45,6 +45,8 @@ type Request =
   | { id: number; type: 'encodeSource'; fileName: string; raw: ArrayBuffer; options: JxlEncodeOptions }
   | { id: number; type: 'encodeThumbnail'; fileName: string; raw: ArrayBuffer }
   | { id: number; type: 'decryptThumbnail'; packageId: string }
+  | { id: number; type: 'saveCurrentThumb'; packageId: string; entryIndex: number }
+  | { id: number; type: 'loadCurrentThumb'; packageId: string; nonce: ArrayBuffer; cipher: ArrayBuffer }
   | { id: number; type: 'buildPackage'; images: PackageImageInput[]; password: Uint8Array; thumbnail?: ArrayBuffer }
   | { id: number; type: 'resetEncoder' }
   | { id: number; type: 'setNativeJxl'; enabled: boolean }
@@ -187,6 +189,14 @@ export class WorkerClient {
 
   decryptThumbnail(packageId: string): Promise<{ buffer: ArrayBuffer }> {
     return this.call({ type: 'decryptThumbnail', packageId });
+  }
+
+  saveCurrentThumb(packageId: string, entryIndex: number): Promise<{ nonce: ArrayBuffer; cipher: ArrayBuffer }> {
+    return this.call({ type: 'saveCurrentThumb', packageId, entryIndex });
+  }
+
+  loadCurrentThumb(packageId: string, nonce: ArrayBuffer, cipher: ArrayBuffer): Promise<ImageResult> {
+    return this.call({ type: 'loadCurrentThumb', packageId, nonce, cipher }, [nonce, cipher]);
   }
 
   buildPackage(images: PackageImageInput[], password: Uint8Array, thumbnail?: ArrayBuffer): Promise<{ buffer: ArrayBuffer }> {

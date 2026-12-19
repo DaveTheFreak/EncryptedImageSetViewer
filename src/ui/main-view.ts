@@ -22,6 +22,10 @@ export interface MainViewDeps {
   onEditSet: (pkg: PackageView) => void;
   onSelectPackage: (pkg: PackageView) => void;
   onImageShown?: (pkgId: string, index: number) => void;
+  /** Called when an image is shown while "Current image as Thumbnail" is on — persists the encrypted thumb. */
+  onCurrentThumbSave?: (pkgId: string, index: number) => void;
+  /** Called when the "Current image as Thumbnail" checkbox is toggled. */
+  onThumbModeChanged?: (enabled: boolean) => void;
   onUnlockPackage: (pkg: PackageView) => void;
   onRemovePackage: (pkg: PackageView) => void;
   onRefreshPackage: (pkg: PackageView) => void;
@@ -114,14 +118,22 @@ export class MainView {
       <div class="main-body">
         <aside id="file-overview">
           <div class="overview-head">
-            <span>Packages</span>
+            <span>Packages/Sets</span>
             <span class="overview-head-btns">
-              <select id="pkg-sort" class="btn small" title="Sort packages">
+              <select id="pkg-sort" class="btn small" title="Sort packages/sets">
                 <option value="added">Added</option>
                 <option value="name">Name</option>
+                <option value="date">Date</option>
               </select>
+              <button id="pkg-sort-dir" class="btn small" title="Sort order (ascending/descending)">&#9650;</button>
               <button id="overview-toggle" class="btn small" title="Collapse">&#9776;</button>
             </span>
+          </div>
+          <div class="overview-sub">
+            <label class="thumb-current-label" title="Show the currently viewed image of each set as its thumbnail (instead of the set's stored thumbnail)">
+              <input type="checkbox" id="pkg-thumb-current" />
+              <span>Dynamic Thumbnails</span>
+            </label>
           </div>
           <ul id="package-list"></ul>
           <div id="pkg-context-menu" class="menu hidden">
@@ -290,15 +302,46 @@ export class MainView {
     const sortEl = this.root.querySelector('#pkg-sort') as HTMLSelectElement;
     try {
       const saved = localStorage.getItem('jxlp-sort');
-      if (saved === 'name' || saved === 'added') this.sortMode = saved;
+      if (saved === 'name' || saved === 'added' || saved === 'date') this.sortMode = saved;
     } catch { /* ignore */ }
     sortEl.value = this.sortMode;
     sortEl.addEventListener('change', () => {
-      this.sortMode = sortEl.value === 'name' ? 'name' : 'added';
+      this.sortMode = sortEl.value === 'name' || sortEl.value === 'date' ? sortEl.value : 'added';
       try {
         localStorage.setItem('jxlp-sort', this.sortMode);
       } catch { /* ignore */ }
       this.renderPackageList();
+    });
+    const dirBtn = this.root.querySelector('#pkg-sort-dir') as HTMLButtonElement;
+    try {
+      const savedDir = localStorage.getItem('jxlp-sort-dir');
+      if (savedDir === 'desc') this.sortDir = 'desc';
+    } catch { /* ignore */ }
+    const syncDirBtn = () => {
+      dirBtn.textContent = this.sortDir === 'asc' ? '▲' : '▼';
+      dirBtn.title = this.sortDir === 'asc' ? 'Sort order: ascending (click for descending)' : 'Sort order: descending (click for ascending)';
+    };
+    syncDirBtn();
+    dirBtn.addEventListener('click', () => {
+      this.sortDir = this.sortDir === 'asc' ? 'desc' : 'asc';
+      try {
+        localStorage.setItem('jxlp-sort-dir', this.sortDir);
+      } catch { /* ignore */ }
+      syncDirBtn();
+      this.renderPackageList();
+    });
+    const thumbCurBox = this.root.querySelector('#pkg-thumb-current') as HTMLInputElement;
+    try {
+      this.thumbFromCurrent = localStorage.getItem('jxlp-thumb-current') === '1';
+    } catch { /* ignore */ }
+    thumbCurBox.checked = this.thumbFromCurrent;
+    thumbCurBox.addEventListener('change', () => {
+      this.thumbFromCurrent = thumbCurBox.checked;
+      try {
+        localStorage.setItem('jxlp-thumb-current', this.thumbFromCurrent ? '1' : '0');
+      } catch { /* ignore */ }
+      this.applyThumbMode();
+      this.deps.onThumbModeChanged?.(this.thumbFromCurrent);
     });
   }
 
@@ -688,6 +731,65 @@ export class MainView {
     ctx.drawImage(tmp, (bw - dw) / 2, (bh - dh) / 2, dw, dh);
   }
 
+  /**
+   * "Current image as Thumbnail" mode: redraw the list thumbnail of the set
+   * whose image was just shown, from the already-decoded viewer image. This is
+   * the fast path — the pixels are in memory already, so the small canvas is
+   * just re-rasterized (cover-crop draw), no encode, no worker, no extra
+   * memory. Called on every image change.
+   */
+  private refreshThumbFromCurrent(): void {
+    if (!this.thumbFromCurrent || !this.currentImage) return;
+    const { pkg, index, img } = this.currentImage;
+    const canvas = this.thumbCanvasByPkg.get(pkg.id);
+    if (canvas && canvas.parentElement) {
+      this.drawThumb(canvas, img);
+      canvas.dataset.baked = '1';
+    }
+    // persist as encrypted savegame thumbnail (debounced in main)
+    this.deps.onCurrentThumbSave?.(pkg.id, index);
+  }
+
+  /** Draw a persisted (decrypted) current-image thumbnail into the set's list thumb. Called after unlock. */
+  showCurrentThumb(pkgId: string, img: { width: number; height: number; data: Uint8ClampedArray }): void {
+    if (!this.thumbFromCurrent) return;
+    // the set may have just been unlocked and its list item not re-rendered yet —
+    // make sure the thumb canvas is attached before drawing
+    const pkg = this.deps.packages.find((p) => p.id === pkgId);
+    if (pkg && pkg.status === 'open') this.renderPackageList();
+    const canvas = this.thumbCanvasByPkg.get(pkgId);
+    if (canvas && canvas.parentElement) {
+      const data = img.data instanceof Uint8ClampedArray ? img.data : new Uint8ClampedArray(img.data as unknown as ArrayBuffer);
+      this.drawThumb(canvas, { width: img.width, height: img.height, data });
+      canvas.dataset.baked = '1'; // stored thumbnail must not overwrite this later
+    }
+  }
+
+  /** Apply the thumbnail mode to all open sets (called when the checkbox is toggled). */
+  private applyThumbMode(): void {
+    for (const pkg of this.deps.packages) {
+      if (pkg.status !== 'open') continue;
+      const canvas = this.thumbCanvasByPkg.get(pkg.id);
+      if (!canvas || !canvas.parentElement) continue;
+      const cur = this.thumbFromCurrent
+        ? this.imageCache.get(this.cacheKey(pkg.id, this.lastIndexByPackage.get(pkg.id) ?? 0))
+        : undefined;
+      if (cur) {
+        this.drawThumb(canvas, cur.img);
+        canvas.dataset.baked = '1';
+      } else {
+        delete canvas.dataset.baked;
+        const stored = this.thumbCache.get(pkg.id);
+        if (stored) {
+          this.drawThumb(canvas, stored);
+          canvas.dataset.baked = '1';
+        } else {
+          void this.loadThumbnail(pkg);
+        }
+      }
+    }
+  }
+
   /** Purge all cached/remembered viewer state for a removed package. */
   removePackageData(packageId: string): void {
     this.thumbCache.delete(packageId);
@@ -807,14 +909,26 @@ export class MainView {
    * at the first/last set, do nothing). Also selects it in the overview.
    */
   /** Sort mode for the package list (persisted locally, non-critical). */
-  private sortMode: 'added' | 'name' = 'added';
+  private sortMode: 'added' | 'name' | 'date' = 'added';
+  /** Sort direction (persisted locally, non-critical). */
+  private sortDir: 'asc' | 'desc' = 'asc';
+  /** "Current image as Thumbnail" mode (persisted locally, non-critical). */
+  private thumbFromCurrent = false;
 
-  /** Packages in display order (Added = insertion order, Name = alphabetical). */
+  /** Packages in display order (Added = insertion order, Name = alphabetical, Date = addedAt), honoring the sort direction. */
   private sortedPackages(): PackageView[] {
+    const dir = this.sortDir === 'desc' ? -1 : 1;
     if (this.sortMode === 'name') {
-      return [...this.deps.packages].sort((a, b) => a.fileName.localeCompare(b.fileName));
+      return [...this.deps.packages].sort((a, b) => dir * a.fileName.localeCompare(b.fileName));
     }
-    return this.deps.packages;
+    if (this.sortMode === 'date') {
+      // Date = creation/modification time of the source file (persisted in the
+      // savegame); falls back to when the set was added for old records
+      return [...this.deps.packages].sort((a, b) => dir * ((a.createdAt ?? a.addedAt ?? 0) - (b.createdAt ?? b.addedAt ?? 0)));
+    }
+    const list = [...this.deps.packages];
+    if (dir === -1) list.reverse();
+    return list;
   }
 
   private stepSet(delta: number): void {
@@ -1279,6 +1393,7 @@ export class MainView {
       if (!cached) throw new Error('image unavailable');
       const img = cached.img;
       this.currentImage = { pkg, index, img };
+      this.refreshThumbFromCurrent();
       if (!this.renderer) {
         this.renderer = await createRenderer(this.canvas, (err) => this.rendererFallbackTo2d(err));
         if (seq !== this.showSeq) return;
@@ -1480,7 +1595,18 @@ export class MainView {
       thumbBox.classList.remove('placeholder');
       const canvas = this.ensureThumbCanvas(pkg);
       if (canvas.parentElement !== thumbBox) thumbBox.prepend(canvas);
-      void this.loadThumbnail(pkg);
+      // "Current image as Thumbnail": draw the set's currently viewed image
+      // (already decoded for the viewer — no worker, no re-encode); fall back
+      // to the stored thumbnail when this set was never viewed this session
+      const cur = this.thumbFromCurrent
+        ? this.imageCache.get(this.cacheKey(pkg.id, this.lastIndexByPackage.get(pkg.id) ?? 0))
+        : undefined;
+      if (cur) {
+        this.drawThumb(canvas, cur.img);
+        canvas.dataset.baked = '1';
+      } else {
+        void this.loadThumbnail(pkg);
+      }
     } else {
       thumbBox.classList.add('placeholder');
       thumbBox.querySelector('.pkg-thumb-canvas')?.remove();

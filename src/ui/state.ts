@@ -18,6 +18,10 @@ export interface PackageView {
   readOnly?: boolean;
   /** Original file size in bytes (for the store-worker memory reserve). */
   size?: number;
+  /** When the set was added to the app (ms epoch; from the session savegame on restore) — used by the Added sort. */
+  addedAt?: number;
+  /** Creation/modification time of the source file (ms epoch, from the File at import; persisted in the savegame) — used by the Date sort. */
+  createdAt?: number;
 }
 
 export interface ViewerSelection {

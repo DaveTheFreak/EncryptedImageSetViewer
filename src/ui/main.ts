@@ -179,6 +179,103 @@ const fingerprints = new Map<string, string>();
 const packageFingerprints = new Map<string, string>();
 /** packageId -> password bytes that opened it (memory only, for Edit Set password reuse). */
 const openPasswords = new Map<string, Uint8Array>();
+
+/** "Current image as Thumbnail" savegame: fingerprint -> base64(nonce‖cipher), cipher encrypted with the set's own key. */
+const curThumbByFp = new Map<string, string>();
+const curThumbTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function toB64(buf: ArrayBuffer): string {
+  const b = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function fromB64(s: string): Uint8Array {
+  const bin = atob(s);
+  const b = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
+  return b;
+}
+
+/** Debounced persist of the currently shown image as the set's encrypted thumbnail. */
+function queueSaveCurrentThumb(pkg: PackageView, index: number): void {
+  const prev = curThumbTimers.get(pkg.id);
+  if (prev) clearTimeout(prev);
+  curThumbTimers.set(pkg.id, setTimeout(() => {
+    curThumbTimers.delete(pkg.id);
+    void (async () => {
+      const fp = packageFingerprints.get(pkg.id);
+      if (!fp) return;
+      try {
+        const { nonce, cipher } = await worker.saveCurrentThumb(pkg.id, index);
+        const combined = new Uint8Array(nonce.byteLength + cipher.byteLength);
+        combined.set(new Uint8Array(nonce), 0);
+        combined.set(new Uint8Array(cipher), nonce.byteLength);
+        curThumbByFp.set(fp, toB64(combined.buffer));
+        persistMeta(pkg);
+      } catch { /* locked or failed — skip this one */ }
+    })();
+  }, 400));
+}
+
+/** Whether "Current image as Thumbnail" is enabled (same savegame key the main view uses). */
+function dynamicThumbsEnabled(): boolean {
+  try { return localStorage.getItem('jxlp-thumb-current') === '1'; } catch { return false; }
+}
+
+/**
+ * If dynamic thumbnails are OFF, delete all persisted current-image thumbnails
+ * from the savegame (the sets themselves stay). Runs at startup — the reliable
+ * point — because async IndexedDB writes during pagehide are not guaranteed.
+ * Mid-session toggling never deletes: the saved thumbs are kept so switching the
+ * setting back on does not need to re-create them.
+ */
+async function purgeSavedThumbsIfDisabled(): Promise<void> {
+  if (dynamicThumbsEnabled()) return;
+  try {
+    const all = await getAllPackages();
+    for (const { fingerprint: fp, meta } of all) {
+      if (meta.curThumb) {
+        curThumbByFp.delete(fp);
+        await putMeta({ ...meta, curThumb: undefined });
+      }
+    }
+  } catch { /* storage blocked — nothing to purge */ }
+}
+
+/**
+ * Dynamic-thumbnail refresh for one set (feature on): use the persisted
+ * savegame thumb if there is one, otherwise build it right now from the set's
+ * last-viewed image (tiny JXL encrypted with the set's key), save it, and show
+ * it. `delayMs` staggers the worker jobs so they run at the LOWEST priority —
+ * after navigation/viewport work.
+ */
+function refreshDynamicThumb(pkg: PackageView, delayMs = 0): void {
+  if (!dynamicThumbsEnabled()) return;
+  setTimeout(() => {
+    void (async () => {
+      try {
+        const fp = packageFingerprints.get(pkg.id);
+        let b64 = fp ? curThumbByFp.get(fp) : undefined;
+        if (!b64) {
+          const idx = mainView.getLastIndex(pkg.id);
+          const { nonce, cipher } = await worker.saveCurrentThumb(pkg.id, idx);
+          const combined = new Uint8Array(nonce.byteLength + cipher.byteLength);
+          combined.set(new Uint8Array(nonce), 0);
+          combined.set(new Uint8Array(cipher), nonce.byteLength);
+          b64 = toB64(combined.buffer);
+          if (fp) {
+            curThumbByFp.set(fp, b64);
+            persistMeta(pkg);
+          }
+        }
+        const raw = fromB64(b64);
+        const img = await worker.loadCurrentThumb(pkg.id, raw.slice(0, 24).buffer as ArrayBuffer, raw.slice(24).buffer as ArrayBuffer);
+        mainView.showCurrentThumb(pkg.id, img);
+      } catch { /* locked/failed — ignore */ }
+    })();
+  }, delayMs);
+}
 /** Set during startup restore: the set that was selected last session. */
 let pendingSelectedId: string | null = null;
 
@@ -200,6 +297,8 @@ function persistMeta(pkg: PackageView): void {
       savedAt: Date.now(),
       thumbIndex: thumbIndexByPkg.get(pkg.id),
       size: sizesByPkg.get(pkg.id),
+      createdAt: pkg.createdAt,
+      curThumb: curThumbByFp.get(fp),
     });
   }, 250));
 }
@@ -241,6 +340,8 @@ window.addEventListener('pagehide', () => {
           savedAt: Date.now(),
           thumbIndex: thumbIndexByPkg.get(id),
           size: sizesByPkg.get(id),
+          createdAt: pkg.createdAt,
+          curThumb: curThumbByFp.get(fp),
         });
       }
     }
@@ -279,7 +380,7 @@ async function importFiles(files: File[], fileHandles?: Map<string, unknown>): P
     if (lower.endsWith('.jxlp')) {
       try {
         const res = await worker.importPackage(id, raw);
-        const pkg: PackageView = { id, fileName: file.name, status: 'locked', count: res.count, names: [], size: file.size };
+        const pkg: PackageView = { id, fileName: file.name, status: 'locked', count: res.count, names: [], size: file.size, addedAt: Date.now(), createdAt: file.lastModified };
         packages.push(pkg);
         fresh.push(pkg);
         const handle = fileHandles?.get(file.name);
@@ -288,23 +389,23 @@ async function importFiles(files: File[], fileHandles?: Map<string, unknown>): P
         if (await savePackageBlob(fp, raw, handle)) {
           const savedThumb = Math.min(readThumbMap()[fp] ?? 0, Math.max(0, res.count - 1));
           if (savedThumb > 0) thumbIndexByPkg.set(id, savedThumb);
-          await putMeta({ fingerprint: fp, fileName: file.name, count: res.count, lastIndex: 0, selected: false, savedAt: Date.now(), size: file.size, thumbIndex: savedThumb });
+          await putMeta({ fingerprint: fp, fileName: file.name, count: res.count, lastIndex: 0, selected: false, savedAt: Date.now(), size: file.size, thumbIndex: savedThumb, createdAt: file.lastModified, curThumb: curThumbByFp.get(fp) });
         } else {
           toast(`Could not save "${file.name}" to this browser's session — keep the .jxlp file, the set will not be restored on next start`, 6000);
         }
       } catch (err) {
         const e = err as Error & { code?: string };
         if (e.code === 'malformed') {
-          packages.push({ id, fileName: file.name, status: 'error', count: 0, names: [], errorMessage: 'Malformed package', size: file.size });
+          packages.push({ id, fileName: file.name, status: 'error', count: 0, names: [], errorMessage: 'Malformed package', size: file.size, addedAt: Date.now(), createdAt: file.lastModified });
           toast(`"${file.name}" is corrupt — malformed package`);
         } else {
-          packages.push({ id, fileName: file.name, status: 'error', count: 0, names: [], errorMessage: e.message, size: file.size });
+          packages.push({ id, fileName: file.name, status: 'error', count: 0, names: [], errorMessage: e.message, size: file.size, addedAt: Date.now(), createdAt: file.lastModified });
         }
       }
     } else {
       // loose JXL: wrap into an in-memory read-only single-image package
       await worker.wrapLoose(id, raw);
-      packages.push({ id, fileName: file.name, status: 'open', count: 1, names: [file.name], readOnly: true, size: raw.byteLength });
+      packages.push({ id, fileName: file.name, status: 'open', count: 1, names: [file.name], readOnly: true, size: raw.byteLength, addedAt: Date.now(), createdAt: file.lastModified });
       fresh.push(packages[packages.length - 1]);
     }
   }
@@ -332,6 +433,7 @@ async function resolvePasswords(): Promise<void> {
     // the display decode also needs it) — then yield between packages so the
     // worker can interleave other requests
     const ordered = [...packages].sort((a, b) => (b.id === pendingSelectedId ? 1 : 0) - (a.id === pendingSelectedId ? 1 : 0));
+    let unlockIdx = 0;
     for (const pkg of ordered) {
       if (pkg.status !== 'locked') continue;
       try {
@@ -345,6 +447,7 @@ async function resolvePasswords(): Promise<void> {
         pkg.byteLengths = res.entries.map((e) => e.byteLength);
         openPasswords.set(pkg.id, new Uint8Array(pw.bytes));
         persistMeta(pkg);
+        refreshDynamicThumb(pkg, (unlockIdx++) * 150); // staggered: lowest worker priority
         if (pkg.id === pendingSelectedId) {
           pendingSelectedId = null;
           mainView.selectOnly(pkg); // restore selection + last viewed image
@@ -392,6 +495,7 @@ async function unlockPackage(pkg: PackageView): Promise<void> {
       pkg.codecs = res.entries.map((e) => e.codec);
       pkg.byteLengths = res.entries.map((e) => e.byteLength);
       persistMeta(pkg);
+      refreshDynamicThumb(pkg);
       mainView.renderPackageList();
       if (pkg.id === pendingSelectedId) {
         pendingSelectedId = null;
@@ -451,6 +555,7 @@ async function removePackage(pkg: PackageView): Promise<void> {
   for (const [fp, id] of fingerprints) {
     if (id === pkg.id) {
       fingerprints.delete(fp); // re-import becomes possible again
+      curThumbByFp.delete(fp); // the persisted thumbnail goes away with the set
       void deletePackage(fp); // also drop from the session savegame
     }
   }
@@ -557,14 +662,19 @@ async function replacePackageWithBytes(pkg: PackageView, buffer: ArrayBuffer, th
   fingerprints.delete(oldFp ?? '');
   packageFingerprints.delete(pkg.id);
   openPasswords.delete(pkg.id);
-  if (oldFp) await deletePackage(oldFp); // drop the old savegame record
+  if (oldFp) {
+    await deletePackage(oldFp); // drop the old savegame record
+    const oldThumb = curThumbByFp.get(oldFp);
+    curThumbByFp.delete(oldFp);
+    if (oldThumb) curThumbByFp.set(newFp, oldThumb); // keep the persisted thumbnail across Refresh
+  }
   const id = pkg.id;
   const handle = handles.get(id);
   sizesByPkg.set(id, buffer.byteLength);
   fingerprints.set(newFp, id);
   packageFingerprints.set(id, newFp);
   const res = await worker.importPackage(id, buffer);
-  const npkg: PackageView = { id, fileName: pkg.fileName, status: 'locked', count: res.count, names: [], size: buffer.byteLength };
+  const npkg: PackageView = { id, fileName: pkg.fileName, status: 'locked', count: res.count, names: [], size: buffer.byteLength, addedAt: pkg.addedAt ?? Date.now(), createdAt: pkg.createdAt ?? Date.now() };
   if (idx >= 0) packages.splice(idx, 0, npkg);
   else packages.push(npkg);
   await savePackageBlob(newFp, buffer, handle);
@@ -577,7 +687,7 @@ async function replacePackageWithBytes(pkg: PackageView, buffer: ArrayBuffer, th
       npkg.fileNames = opened.entries.map((e) => e.fileName);
       npkg.codecs = opened.entries.map((e) => e.codec);
       npkg.byteLengths = opened.entries.map((e) => e.byteLength);
-      await putMeta({ fingerprint: newFp, fileName: npkg.fileName, count: npkg.count, lastIndex, selected: wasSelected, savedAt: Date.now(), thumbIndex, size: buffer.byteLength });
+      await putMeta({ fingerprint: newFp, fileName: npkg.fileName, count: npkg.count, lastIndex, selected: wasSelected, savedAt: Date.now(), thumbIndex, size: buffer.byteLength, createdAt: npkg.createdAt, curThumb: curThumbByFp.get(newFp) });
     } catch {
       /* fall back to locked; user re-enters password */
     }
@@ -669,6 +779,19 @@ mainView = new MainView({
     const pkg = packages.find((p) => p.id === pkgId);
     if (pkg) persistMeta(pkg);
   },
+  onCurrentThumbSave: (pkgId, index) => {
+    const pkg = packages.find((p) => p.id === pkgId);
+    if (pkg) queueSaveCurrentThumb(pkg, index);
+  },
+  onThumbModeChanged: (enabled) => {
+    // toggled ON mid-session: update ALL open sets — staggered so these
+    // low-priority worker jobs run after any navigation/viewport work
+    if (!enabled) return;
+    let i = 0;
+    for (const pkg of packages) {
+      if (pkg.status === 'open') refreshDynamicThumb(pkg, (i++) * 150);
+    }
+  },
   onUnlockPackage: (pkg) => void unlockPackage(pkg),
   onRemovePackage: (pkg) => void removePackage(pkg),
   onExportPackages: (pkgs) => {
@@ -721,9 +844,10 @@ async function restoreSession(): Promise<void> {
     packageFingerprints.set(id, fp);
     if (handle) handles.set(id, handle);
     if (typeof meta.size === 'number') sizesByPkg.set(id, meta.size);
+    if (meta.curThumb && dynamicThumbsEnabled()) curThumbByFp.set(fp, meta.curThumb);
     try {
       const res = await worker.importPackage(id, blob);
-      const pkg: PackageView = { id, fileName: meta.fileName, status: 'locked', count: res.count, names: [], size: meta.size };
+      const pkg: PackageView = { id, fileName: meta.fileName, status: 'locked', count: res.count, names: [], size: meta.size, addedAt: meta.savedAt, createdAt: meta.createdAt ?? meta.savedAt };
       packages.push(pkg);
       mainView.setLastIndex(id, Math.min(meta.lastIndex, Math.max(0, res.count - 1)));
       if (typeof meta.thumbIndex === 'number') thumbIndexByPkg.set(id, meta.thumbIndex);
@@ -744,4 +868,10 @@ app.append(mainView.root, encryptView.root, exportSetView.root, settingsView.roo
 setupFilePicker();
 setupDrop();
 showView('main');
-void restoreSession();
+// startup: drop saved dynamic thumbs when the feature is off — BEFORE restoring,
+// so a purged record can never be re-read into memory and re-saved later
+void (async () => {
+  await purgeSavedThumbsIfDisabled();
+  await restoreSession();
+})();
+window.addEventListener('pagehide', () => { void purgeSavedThumbsIfDisabled(); }); // best-effort on close

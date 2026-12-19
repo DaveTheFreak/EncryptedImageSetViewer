@@ -12,11 +12,13 @@ import {
   decryptEntry,
   decryptThumbnail,
   buildPackage,
+  NONCE_LENGTH,
   type ParsedPackage,
   type PackageIndexEntry,
   type PackageImageInput,
 } from '../core/package.js';
-import { decodeJxlWithBackend, encodeJxl, releaseEncoderMemory, buildEncodeAttempts, pickEffortForTimeBudget, ENCODE_TIME_BUDGET_SEC, setNativeJxlEnabled, encodeScaleForPixels, maxEncodePixels, probeEncoder64, setEncoder64Allowed, has64BitEncoder, type RawImage, type JxlEncodeOptions } from '../core/jxl.js';
+import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
+import { decodeJxl, decodeJxlWithBackend, encodeJxl, releaseEncoderMemory, buildEncodeAttempts, pickEffortForTimeBudget, ENCODE_TIME_BUDGET_SEC, setNativeJxlEnabled, encodeScaleForPixels, maxEncodePixels, probeEncoder64, setEncoder64Allowed, has64BitEncoder, type RawImage, type JxlEncodeOptions } from '../core/jxl.js';
 
 import { formatForCodec, formatForFileName, VIEW_MAX_LONG_EDGE, type EntryCodec } from '../core/formats.js';
 import { sha256 } from 'hash-wasm';
@@ -52,6 +54,8 @@ type Request =
   | { id: number; type: 'encodeSource'; fileName: string; raw: ArrayBuffer; options: JxlEncodeOptions }
   | { id: number; type: 'encodeThumbnail'; fileName: string; raw: ArrayBuffer }
   | { id: number; type: 'decryptThumbnail'; packageId: string }
+  | { id: number; type: 'saveCurrentThumb'; packageId: string; entryIndex: number }
+  | { id: number; type: 'loadCurrentThumb'; packageId: string; nonce: ArrayBuffer; cipher: ArrayBuffer }
   | { id: number; type: 'buildPackage'; images: PackageImageInput[]; password: Uint8Array; thumbnail?: ArrayBuffer }
   | { id: number; type: 'probeEncoder64' }
   | { id: number; type: 'setEncoder64Allowed'; allowed: boolean }
@@ -394,6 +398,52 @@ async function handle(req: Request): Promise<void> {
         if (!state.key) throw new Error('package is locked');
         const buffer = decryptThumbnail(state.parsed, state.key);
         reply(req.id, { buffer: buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength) }, [buffer.buffer]);
+      } catch (err) {
+        if (err instanceof AuthenticationError) fail(req.id, 'Authentication failed', 'auth');
+        else fail(req.id, String(err));
+      }
+      return;
+    }
+    case 'saveCurrentThumb': {
+      // "Current image as Thumbnail" savegame: encode the currently shown entry
+      // as a tiny JXL (320px long edge, fast effort) and encrypt it with the set's
+      // OWN key — so it unlocks with the same password and is deleted together
+      // with the set's session record. Returns nonce‖cipher as raw buffers.
+      try {
+        const state = store.get(req.packageId);
+        if (!state || state.kind !== 'pkg') throw new Error('unknown package');
+        if (!state.key || !state.index) throw new Error('package is locked');
+        const entry = state.index[req.entryIndex];
+        if (!entry) throw new Error('entry index out of range');
+        const plain = decryptEntry(state.parsed, req.entryIndex, state.key);
+        const fmt = formatForCodec(entry.codec as EntryCodec);
+        const { image: decoded } = await fmt.decode(plain.slice().buffer as ArrayBuffer);
+        const scale = Math.min(1, 320 / Math.max(decoded.width, decoded.height));
+        const small = downscaleRaw(decoded, scale);
+        const jxl = new Uint8Array(await encodeJxl(small, { lossless: true, quality: 100, effort: 1 }));
+        const nonce = crypto.getRandomValues(new Uint8Array(NONCE_LENGTH));
+        const cipher = xchacha20poly1305(state.key, nonce, state.parsed.aad ?? undefined).encrypt(jxl);
+        const nonceBuf = nonce.buffer.slice(nonce.byteOffset, nonce.byteOffset + nonce.byteLength) as ArrayBuffer;
+        const cipherBuf = cipher.buffer.slice(cipher.byteOffset, cipher.byteOffset + cipher.byteLength) as ArrayBuffer;
+        reply(req.id, { nonce: nonceBuf, cipher: cipherBuf }, [nonceBuf, cipherBuf]);
+      } catch (err) {
+        fail(req.id, String(err));
+      }
+      return;
+    }
+    case 'loadCurrentThumb': {
+      // Decrypt a persisted current-image thumbnail with the set's key and
+      // decode it for the list thumbnail.
+      try {
+        const state = store.get(req.packageId);
+        if (!state || state.kind !== 'pkg') throw new Error('unknown package');
+        if (!state.key) throw new Error('package is locked');
+        const plain = xchacha20poly1305(state.key, new Uint8Array(req.nonce), state.parsed.aad ?? undefined).decrypt(new Uint8Array(req.cipher));
+        const img = await decodeJxl(plain.slice().buffer as ArrayBuffer);
+        // reply with the typed array itself (like decodeJxl does) — a raw
+        // ArrayBuffer would arrive unwrapped and draw black
+        const data = img.data;
+        reply(req.id, { width: img.width, height: img.height, data }, [data.buffer as ArrayBuffer]);
       } catch (err) {
         if (err instanceof AuthenticationError) fail(req.id, 'Authentication failed', 'auth');
         else fail(req.id, String(err));
