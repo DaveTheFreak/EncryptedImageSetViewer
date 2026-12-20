@@ -18,7 +18,7 @@ import {
   type PackageImageInput,
 } from '../core/package.js';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
-import { decodeJxl, decodeJxlWithBackend, encodeJxl, releaseEncoderMemory, buildEncodeAttempts, pickEffortForTimeBudget, ENCODE_TIME_BUDGET_SEC, setNativeJxlEnabled, encodeScaleForPixels, maxEncodePixels, probeEncoder64, setEncoder64Allowed, has64BitEncoder, type RawImage, type JxlEncodeOptions } from '../core/jxl.js';
+import { decodeJxl, decodeJxlWithBackend, encodeJxl, releaseEncoderMemory, buildEncodeAttempts, setNativeJxlEnabled, encodeScaleForPixels, maxEncodePixels, probeEncoder64, setEncoder64Allowed, has64BitEncoder, type RawImage, type JxlEncodeOptions } from '../core/jxl.js';
 
 import { formatForCodec, formatForFileName, VIEW_MAX_LONG_EDGE, type EntryCodec } from '../core/formats.js';
 import { sha256 } from 'hash-wasm';
@@ -360,14 +360,9 @@ async function handle(req: Request): Promise<void> {
         // decode at FULL resolution — the encode pixel budget is applied at
         // encode time (encodeWithFallback), not by downscaling the decode
         const { image: rawImg, sourceWidth, sourceHeight } = await decodeSource(req.fileName, req.raw);
-        // pick the highest effort whose predicted time fits the budget on
-        // this machine, predicted at the pixel count actually encoded (after
-        // the active encode budget is applied); falls back to the plain
-        // cap if never calibrated
-        const effPx = Math.min(rawImg.width * rawImg.height, await maxEncodePixels());
-        const opts = mpPerSecAtEffort7 > 0
-          ? { ...req.options, effort: pickEffortForTimeBudget(effPx, mpPerSecAtEffort7, ENCODE_TIME_BUDGET_SEC, req.options.effort) }
-          : req.options;
+        // the slider effort is used as-is (the only automatic adjustment is the
+        // pixel-budget downscale for the 32-bit encoder, applied in encodeWithFallback)
+        const opts = req.options;
         const { buffer, downscaledTo: shrunk, lossy } = await encodeWithFallback(rawImg, opts);
         const downscaledTo = shrunk ?? (sourceWidth !== rawImg.width || sourceHeight !== rawImg.height
           ? { width: rawImg.width, height: rawImg.height }

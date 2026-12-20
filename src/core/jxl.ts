@@ -188,7 +188,9 @@ function fullEncodeOptions(options: JxlEncodeOptions): Record<string, unknown> {
  * 2 GB memory cap, so large images are always capped to a moderate effort.
  */
 export function capEffortForPixels(pixels: number, requested: number): number {
-  return pixels > 12_000_000 ? Math.min(requested, 3) : requested;
+  // memory-safety cap only for the 32-bit (2 GB) encoder; the 64-bit memory64
+  // encoder has no such limit, so there the slider effort is used as-is
+  return !has64BitEncoder() && pixels > 12_000_000 ? Math.min(requested, 3) : requested;
 }
 
 /**

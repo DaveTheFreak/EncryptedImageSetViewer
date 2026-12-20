@@ -6,7 +6,7 @@
  */
 import type { WorkerPool } from './worker-pool.js';
 import { promptPasswordTwice, promptText, toast } from './password-dialog.js';
-import { pickEffortForTimeBudget, ENCODE_TIME_BUDGET_SEC, MAX_ENCODE_PIXELS, has64BitEncoder, encodeScaleForPixels } from '../core/jxl.js';
+import { MAX_ENCODE_PIXELS, has64BitEncoder, encodeScaleForPixels } from '../core/jxl.js';
 import { imageDimensionsFromBytes } from '../core/imagedims.js';
 import { codecFromFileName, type EntryCodec } from '../core/package.js';
 import { acceptedFormatsHint, formatForFileName } from '../core/formats.js';
@@ -38,6 +38,8 @@ interface PendingImage {
   id: number;
   fileName: string;
   size: number;
+  /** File modification time (ms epoch) for disk files; undefined for set entries — used by the Date sort. */
+  date?: number;
   /** New image picked from disk. Null for entries already inside the edited set. */
   file: File | null;
   /** Display name (entries keep their original display name). */
@@ -65,6 +67,8 @@ export class EncryptView {
   readonly root: HTMLDivElement;
   private deps: EncryptViewDeps;
   private images: PendingImage[] = [];
+  /** Image-list sort mode in Encrypt/Edit Set (persisted; only Name/Date — no "Added" here). */
+  private imgSortMode: 'name' | 'date' = 'name';
   /** Index into images[] used as the package thumbnail (default: first image). */
   private thumbIndex = 0;
   private listEl: HTMLUListElement;
@@ -79,6 +83,10 @@ export class EncryptView {
   private losslessBox: HTMLInputElement;
   private qualityRow: HTMLLabelElement;
   private qualitySlider: HTMLInputElement;
+  private effortRow: HTMLLabelElement;
+  private effortSlider: HTMLInputElement;
+  private effortVal: HTMLSpanElement;
+  private effortHint: HTMLParagraphElement;
   private qualityVal: HTMLSpanElement;
   private estEl: HTMLDivElement;
   private warnEl: HTMLDivElement;
@@ -111,7 +119,10 @@ export class EncryptView {
         <div class="list-toolbar">
           <span id="list-count"></span>
           <span id="thumb-label" class="hint"></span>
-          <button id="sort-name-btn" class="btn small">Sort by Name</button>
+          <select id="img-sort" class="btn small" title="Sort images">
+            <option value="name" selected>Name</option>
+            <option value="date">Date</option>
+          </select>
           <button id="clear-btn" class="btn small">Clear selection</button>
         </div>
         <ul id="encrypt-list"></ul>
@@ -129,11 +140,16 @@ export class EncryptView {
             </label>
             <label class="setting hidden" id="jxl-quality-row" for="jxl-quality">
               <span>Quality</span>
-              <input type="range" id="jxl-quality" min="1" max="100" value="90" />
+              <input type="range" id="jxl-quality" min="1" max="99" value="90" />
               <span class="setting-val" id="jxl-quality-val">90</span>
             </label>
+            <label class="setting" id="jxl-effort-row" for="jxl-effort">
+              <span>Effort</span>
+              <input type="range" id="jxl-effort" min="1" max="9" value="3" />
+              <span class="setting-val effort-green" id="jxl-effort-val">3</span>
+            </label>
           </div>
-          <p class="hint">When converting, effort is chosen automatically per image to keep encoding around 5 seconds on this machine (the effort used is shown during export). Full resolution is kept when this browser supports the 64-bit JXL encoder; otherwise images beyond ~20 megapixels are downscaled (the 32-bit encoder's 2 GB memory limit) and a warning is shown below.</p>
+          <p class="hint" id="jxl-effort-hint">Effort = how hard the encoder tries (1–9): higher gives smaller files but takes longer — high values can take minutes or make the app unresponsive for a while. The value shown during export is the one used. (Green = fast, yellow = slower, red = very slow.) The only automatic adjustment: without 64-bit JXL encoder support, images beyond ~20 megapixels are downscaled and a warning is shown below.</p>
         </div>
         <div id="est-size" class="hint"></div>
         <div id="est-warn" class="est-warn hidden"></div>
@@ -164,6 +180,10 @@ export class EncryptView {
     this.qualityRow = this.root.querySelector('#jxl-quality-row') as HTMLLabelElement;
     this.qualitySlider = this.root.querySelector('#jxl-quality') as HTMLInputElement;
     this.qualityVal = this.root.querySelector('#jxl-quality-val') as HTMLSpanElement;
+    this.effortRow = this.root.querySelector('#jxl-effort-row') as HTMLLabelElement;
+    this.effortSlider = this.root.querySelector('#jxl-effort') as HTMLInputElement;
+    this.effortVal = this.root.querySelector('#jxl-effort-val') as HTMLSpanElement;
+    this.effortHint = this.root.querySelector('#jxl-effort-hint') as HTMLParagraphElement;
     this.estEl = this.root.querySelector('#est-size') as HTMLDivElement;
     this.warnEl = this.root.querySelector('#est-warn') as HTMLDivElement;
     this.errEl = this.root.querySelector('#est-err') as HTMLDivElement;
@@ -174,14 +194,30 @@ export class EncryptView {
     });
     // Lossless checked -> quality row hidden; unchecked -> slider sets the lossy quality
     this.losslessBox.addEventListener('change', () => {
+      // lossless -> effort slider; lossy -> quality slider
       this.qualityRow.classList.toggle('hidden', this.losslessBox.checked);
       this.qualitySlider.disabled = this.losslessBox.checked;
+      this.effortRow.classList.toggle('hidden', !this.losslessBox.checked);
+      this.effortSlider.disabled = !this.losslessBox.checked;
+      this.effortHint.classList.toggle('hidden', !this.losslessBox.checked);
       this.updateEstimate();
     });
     this.qualitySlider.addEventListener('input', () => {
       this.qualityVal.textContent = this.qualitySlider.value;
       this.updateEstimate();
     });
+    const syncEffort = () => {
+      const v = Number(this.effortSlider.value);
+      this.effortVal.textContent = String(v);
+      // green 1-4: <=0.12x of effort-7 time (and the app caps big images to 3 anyway)
+      // yellow 5-7: 0.2-1x of effort-7; red 8-9: 6x-25x — minutes on multi-MP photos
+      this.effortVal.className = `setting-val ${v <= 4 ? 'effort-green' : v <= 7 ? 'effort-yellow' : 'effort-red'}`;
+    };
+    this.effortSlider.addEventListener('input', () => {
+      syncEffort();
+      this.updateEstimate();
+    });
+    syncEffort();
     this.modeSel.addEventListener('change', () => {
       this.jxlOptions.classList.toggle('hidden', this.modeSel.value !== 'jxl');
       this.updateEstimate();
@@ -214,13 +250,18 @@ export class EncryptView {
       this.thumbIndex = 0;
       this.renderList();
     });
-    (this.root.querySelector('#sort-name-btn') as HTMLButtonElement).addEventListener('click', () => {
-      // keep the thumbnail pointing at the same image
-      const thumbId = this.images[this.thumbIndex]?.id;
-      this.images.sort((a, b) => a.fileName.localeCompare(b.fileName, undefined, { numeric: true }));
-      const ti = this.images.findIndex((im) => im.id === thumbId);
-      this.thumbIndex = ti >= 0 ? ti : 0;
-      this.renderList();
+    const imgSortEl = this.root.querySelector('#img-sort') as HTMLSelectElement;
+    try {
+      const saved = localStorage.getItem('jxlp-img-sort');
+      if (saved === 'date' || saved === 'name') this.imgSortMode = saved;
+    } catch { /* ignore */ }
+    imgSortEl.value = this.imgSortMode;
+    imgSortEl.addEventListener('change', () => {
+      this.imgSortMode = imgSortEl.value === 'date' ? 'date' : 'name';
+      try {
+        localStorage.setItem('jxlp-img-sort', this.imgSortMode);
+      } catch { /* ignore */ }
+      this.applyImageSort();
     });
     this.exportBtn.addEventListener('click', () => void this.export());
   }
@@ -240,6 +281,12 @@ export class EncryptView {
     this.qualitySlider.value = '90';
     this.qualitySlider.disabled = true;
     this.qualityVal.textContent = '90';
+    this.effortRow.classList.remove('hidden');
+    this.effortSlider.value = '3';
+    this.effortSlider.disabled = false;
+    this.effortVal.textContent = '3';
+    this.effortVal.className = 'setting-val effort-green';
+    this.effortHint.classList.remove('hidden');
     this.estEl.textContent = '';
     this.warnEl.textContent = '';
     this.warnEl.classList.add('hidden');
@@ -287,8 +334,22 @@ export class EncryptView {
         toast(`"${file.name}" is not a supported format — use ${ACCEPTED_HINT}`, 4000);
         continue;
       }
-      this.images.push({ id: nextId++, fileName: file.name, size: file.size, file });
+      this.images.push({ id: nextId++, fileName: file.name, size: file.size, file, date: file.lastModified });
     }
+    // newly dropped/picked images are sorted automatically per the selected mode
+    this.applyImageSort();
+  }
+
+  /** Sort the image list by the selected mode, keeping the thumbnail on the same image. */
+  private applyImageSort(): void {
+    const thumbId = this.images[this.thumbIndex]?.id;
+    if (this.imgSortMode === 'date') {
+      this.images.sort((a, b) => ((a.date ?? 0) - (b.date ?? 0)) || a.fileName.localeCompare(b.fileName, undefined, { numeric: true }));
+    } else {
+      this.images.sort((a, b) => a.fileName.localeCompare(b.fileName, undefined, { numeric: true }));
+    }
+    const ti = this.images.findIndex((im) => im.id === thumbId);
+    this.thumbIndex = ti >= 0 ? ti : 0;
     this.renderList();
   }
 
@@ -375,6 +436,40 @@ export class EncryptView {
       this.warnEl.textContent = warning;
       this.warnEl.classList.toggle('hidden', !warning);
     })();
+  }
+
+  /**
+   * The ONE "Convert to JPEG XL" encode path — used identically by Encrypt Set
+   * (new files) and Edit Set (entries decrypted from the open set); only the
+   * source bytes differ, and those are resolved by the caller. Predicts the
+   * effort from the file header, then shows the ACTUAL effort the worker used
+   * (the worker caps effort for large images and fits the time budget itself).
+   * The stored entry is named .jxl so the file ending matches the stored codec.
+   */
+  private async encodeToJxl(
+    im: (typeof this.images)[number],
+    base: string,
+    srcRaw: ArrayBuffer,
+    options: { lossless: boolean; quality: number; effort: number },
+    step: number,
+  ): Promise<{ name: string; fileName: string; codec: EntryCodec; data: Uint8Array }> {
+    const lossless = options.lossless;
+    const quality = options.quality;
+    // the slider effort is used and shown as-is — no auto-picking (the only
+    // automatic adjustment left is the 64/32-bit pixel-budget downscale)
+    this.statusEl.textContent = `Encoding ${step}/${this.images.length}: ${im.fileName} (effort ${options.effort}${lossless ? ', lossless' : `, quality ${quality}`})`;
+    const { buffer, downscaledTo, lossy } = await this.deps.worker.encodeSource(im.fileName, srcRaw, options);
+    if (downscaledTo) {
+      toast(`${im.fileName} downscaled to ${downscaledTo.width}x${downscaledTo.height} (large image${lossless ? ', still lossless' : ''})`);
+    }
+    if (lossy) {
+      toast(`${im.fileName} was encoded LOSSY (last resort for an oversized image) — no longer bit-exact`, 6000);
+    }
+    // stored as JXL, so the entry is NAMED .jxl (not the original extension):
+    // everywhere the set is shown or exported, the file-type ending matches
+    // what is actually stored. Old sets keep their original names — readers
+    // just take the stored string.
+    return { name: base, fileName: `${base}.jxl`, codec: 'jxl', data: new Uint8Array(buffer) };
   }
 
   /** Re-evaluate encoder-dependent hints (called when the 64-bit encoder setting changes in Settings). */
@@ -535,12 +630,8 @@ export class EncryptView {
       const options = {
         lossless,
         quality, // used when lossy; the rare last-resort fallback for oversized lossless images
-        effort: 9, // max effort; the worker picks the actual effort per image to fit the time budget
+        effort: Number(this.effortSlider.value), // slider sets the MAX; the worker caps it per image (size + time budget)
       };
-      if (mode === 'jxl') {
-        this.statusEl.textContent = 'Calibrating encoder…';
-      }
-      const cal = mode === 'jxl' ? await this.deps.worker.calibrate() : { mpPerSecAtEffort7: 0, seconds: 0 };
       const encoded: { name: string; fileName: string; codec: EntryCodec; data: Uint8Array }[] = [];
       for (let i = 0; i < this.images.length; i++) {
         if (this.cancelRequested) {
@@ -549,50 +640,33 @@ export class EncryptView {
         }
         const im = this.images[i];
         const base = im.fileName.replace(/\.[^.]+$/, '');
+        // source bytes + name: existing set entries come from the open package,
+        // newly added files from disk
+        let srcRaw: ArrayBuffer;
         if (im.entry) {
-          // existing set image: reuse its stored bytes bit-exact (no re-encode, codec preserved)
-          this.statusEl.textContent = `Reusing ${i + 1}/${this.images.length}: ${im.fileName}`;
-          const { buffer, codec } = await this.deps.worker.decryptEntryStored(im.entry.packageId, im.entry.index);
-          encoded.push({ name: base, fileName: im.fileName, codec, data: new Uint8Array(buffer) });
-          continue;
-        }
-        if (mode === 'store') {
+          if (mode === 'store') {
+            // "Save in place": reuse the stored bytes bit-exact (no re-encode, codec preserved)
+            this.statusEl.textContent = `Reusing ${i + 1}/${this.images.length}: ${im.fileName}`;
+            const { buffer, codec } = await this.deps.worker.decryptEntryStored(im.entry.packageId, im.entry.index);
+            encoded.push({ name: base, fileName: im.fileName, codec, data: new Uint8Array(buffer) });
+            continue;
+          }
+          // "Convert to JPEG XL" in Edit Set: re-encode the stored entry, exactly
+          // like a newly added file in Encrypt Set
+          this.statusEl.textContent = `Decrypting ${i + 1}/${this.images.length}: ${im.fileName}`;
+          ({ buffer: srcRaw } = await this.deps.worker.decryptEntryStored(im.entry.packageId, im.entry.index));
+        } else if (mode === 'store') {
           // save in place: store the original file bytes untouched
           this.statusEl.textContent = `Storing ${i + 1}/${this.images.length}: ${im.fileName} (no conversion)`;
           const raw = await im.file!.arrayBuffer();
           encoded.push({ name: base, fileName: im.file!.name, codec: codecFromFileName(im.file!.name), data: new Uint8Array(raw) });
           continue;
+        } else {
+          srcRaw = await im.file!.arrayBuffer();
         }
-        // convert to JPEG XL; predict the effort the worker will pick, from the
-        // file header (no decode needed), at the pixel count actually encoded
-        // (the worker applies the MAX_ENCODE_PIXELS budget itself).
-        // AVIF/HEIC may keep their meta box at the END of the file, so when
-        // the head yields nothing, also scan the last 64 KB.
-        let header: { width: number; height: number } | null = im.dims ?? null;
-        if (!header) {
-          header = await this.sniffDims(im.file!);
-          im.dims = header;
-        }
-        let effEffort = options.effort;
-        if (header) {
-          const budget = has64BitEncoder() ? Number.MAX_SAFE_INTEGER : MAX_ENCODE_PIXELS;
-          const px = Math.min(header.width * header.height, budget);
-          effEffort = pickEffortForTimeBudget(px, cal.mpPerSecAtEffort7, ENCODE_TIME_BUDGET_SEC, options.effort);
-        }
-        this.statusEl.textContent = `Encoding ${i + 1}/${this.images.length}: ${im.fileName} (effort ${effEffort}${lossless ? ', lossless' : `, quality ${quality}`})`;
-        const raw = await im.file!.arrayBuffer();
-        const { buffer, downscaledTo, lossy } = await this.deps.worker.encodeSource(im.fileName, raw, options);
-        if (downscaledTo) {
-          toast(`${im.fileName} downscaled to ${downscaledTo.width}x${downscaledTo.height} (large image${lossless ? ', still lossless' : ''})`);
-        }
-        if (lossy) {
-          toast(`${im.fileName} was encoded LOSSY (last resort for an oversized image) — no longer bit-exact`, 6000);
-        }
-        // stored as JXL, so the entry is NAMED .jxl (not the original extension):
-        // everywhere the set is shown or exported, the file-type ending matches
-        // what is actually stored. Old sets keep their original names — readers
-        // just take the stored string.
-        encoded.push({ name: base, fileName: `${base}.jxl`, codec: 'jxl', data: new Uint8Array(buffer) });
+        // the ONE JXL encode path — Encrypt Set (files from disk) and Edit Set
+        // (entries decrypted from the open set) both go through encodeToJxl
+        encoded.push(await this.encodeToJxl(im, base, srcRaw, options, i + 1));
       }
       if (this.cancelRequested) {
         this.statusEl.textContent = 'Export cancelled';

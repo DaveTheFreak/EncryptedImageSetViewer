@@ -407,6 +407,11 @@ html, body {
 .setting input[type="range"] { flex: 1 1 auto; }
 .setting-val { min-width: 2.5em; text-align: right; color: var(--muted); }
 
+/* effort slider value: green = fast, yellow = slower, red = very slow */
+.effort-green { color: #4caf50; font-weight: 700; }
+.effort-yellow { color: #ffc107; font-weight: 700; }
+.effort-red { color: var(--danger); font-weight: 700; }
+
 .export-row { display: flex; align-items: center; gap: 12px; }
 #export-status { color: var(--muted); font-size: 13px; }
 
