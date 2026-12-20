@@ -18,15 +18,6 @@ import { sniffIsoBmff, sniffJpeg, sniffPng, type Dims } from './imagedims.js';
 /** How an entry's plaintext bytes are encoded inside a .jxlp package (index codec byte). */
 export type EntryCodec = 'jxl' | 'png' | 'jpeg' | 'heic' | 'avif' | 'other';
 
-/**
- * Viewing decodes are capped at this long edge (the viewer is fit-to-screen,
- * there is no zoom): an in-place 8K source would otherwise materialize a
- * ~200 MB RGBA buffer and a multi-second full-res decode on every first
- * view. Export (decodeAndPng) deliberately does NOT use this cap — exports
- * stay bit-exact.
- */
-export const VIEW_MAX_LONG_EDGE = 5120;
-
 export interface DecodedFormat {
   image: RawImage;
   /** which decoder produced the pixels ('native' | 'wasm' | 'browser') — diagnostics only */
@@ -50,21 +41,36 @@ export interface FormatHandler {
 }
 
 /** Formats decoded by the browser's own image pipeline (createImageBitmap). */
-async function decodeViaBrowserBitmap(buffer: ArrayBuffer, maxLongEdge?: number): Promise<DecodedFormat> {
-  let bmp = await createImageBitmap(new Blob([buffer]));
-  // downscale inside the browser's accelerated pipeline BEFORE any readback,
-  // so an 8K source never materializes a ~200 MB RGBA buffer in the worker
-  if (maxLongEdge) {
-    const long = Math.max(bmp.width, bmp.height);
-    if (long > maxLongEdge) {
-      const scale = maxLongEdge / long;
-      const small = await createImageBitmap(bmp, {
-        resizeWidth: Math.max(1, Math.round(bmp.width * scale)),
-        resizeHeight: Math.max(1, Math.round(bmp.height * scale)),
-        resizeQuality: 'high',
-      });
-      bmp.close();
-      bmp = small;
+async function decodeViaBrowserBitmap(buffer: ArrayBuffer, maxLongEdge?: number, sniff?: (b: Uint8Array) => Dims | null): Promise<DecodedFormat> {
+  // When a cap is set and the header tells us the source exceeds it, decode
+  // DIRECTLY at the target size in a single createImageBitmap call — JPEG in
+  // particular decodes DCT-scaled, so this skips the full-res decode entirely.
+  // (Decoding full-res first and resizing in a second pass was slower than no
+  // cap at all for large photos.)
+  let bmp: ImageBitmap;
+  const dims = maxLongEdge && sniff ? sniff(new Uint8Array(buffer)) : null;
+  if (dims && Math.max(dims.width, dims.height) > maxLongEdge!) {
+    const scale = maxLongEdge! / Math.max(dims.width, dims.height);
+    bmp = await createImageBitmap(new Blob([buffer]), {
+      resizeWidth: Math.max(1, Math.round(dims.width * scale)),
+      resizeHeight: Math.max(1, Math.round(dims.height * scale)),
+      resizeQuality: 'medium',
+    });
+  } else {
+    bmp = await createImageBitmap(new Blob([buffer]));
+    // fallback when the header couldn't be sniffed: downscale in a second pass
+    if (maxLongEdge) {
+      const long = Math.max(bmp.width, bmp.height);
+      if (long > maxLongEdge) {
+        const scale = maxLongEdge / long;
+        const small = await createImageBitmap(bmp, {
+          resizeWidth: Math.max(1, Math.round(bmp.width * scale)),
+          resizeHeight: Math.max(1, Math.round(bmp.height * scale)),
+          resizeQuality: 'medium',
+        });
+        bmp.close();
+        bmp = small;
+      }
     }
   }
   const w = bmp.width;
@@ -126,7 +132,7 @@ export const FORMATS: readonly FormatHandler[] = [
     accepted: true,
     photo: true,
     sniffDims: sniffJpeg,
-    decode: decodeViaBrowserBitmap,
+    decode: (buffer, maxLongEdge) => decodeViaBrowserBitmap(buffer, maxLongEdge, sniffJpeg),
   },
   {
     codec: 'png',
@@ -135,7 +141,7 @@ export const FORMATS: readonly FormatHandler[] = [
     accepted: true,
     photo: false,
     sniffDims: sniffPng,
-    decode: decodeViaBrowserBitmap,
+    decode: (buffer, maxLongEdge) => decodeViaBrowserBitmap(buffer, maxLongEdge, sniffPng),
   },
   {
     codec: 'other',

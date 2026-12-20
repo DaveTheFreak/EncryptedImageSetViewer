@@ -279,8 +279,10 @@ html, body {
 .fx-popup-title { font-weight: 600; }
 
 /* Settings window (File > Settings) */
+.settings-title { font-weight: 600; color: var(--muted); font-size: 13px; margin: 14px 0 0; }
 .settings-rows { display: flex; flex-direction: column; gap: 10px; margin: 12px 0 14px; }
 .settings-row { flex-direction: row; align-items: center; gap: 10px; cursor: pointer; }
+.settings-row input[type='range'] { flex: 1 1 auto; }
 .settings-row input[type='checkbox'] { width: 16px; height: 16px; flex: none; }
 .settings-row span { font-weight: 600; font-size: 13px; }
 .settings-row input[type='checkbox']:disabled { opacity: 0.45; cursor: not-allowed; }

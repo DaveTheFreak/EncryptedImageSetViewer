@@ -7,7 +7,7 @@
  * Features that the startup probe found unavailable are greyed out.
  */
 import type { WorkerPool } from './worker-pool.js';
-import { getAppSettings, updateAppSettings, getFeatureAvailability } from './app-settings.js';
+import { getAppSettings, updateAppSettings, getFeatureAvailability, maxDecodeResPixels, MAX_DECODE_RES_UNLIMITED } from './app-settings.js';
 import { setNativeJxlEnabled as setNativeJxlEnabledMain, setEncoder64Allowed as setEncoder64AllowedMain, probeEncoder64 as probeEncoder64Main } from '../core/jxl.js';
 import { toast } from './password-dialog.js';
 import { perfLog } from './perflog.js';
@@ -31,6 +31,8 @@ export class SettingsView {
   private bdecRow: HTMLLabelElement;
   private enc64Box: HTMLInputElement;
   private enc64Row: HTMLLabelElement;
+  private maxDecSlider: HTMLInputElement;
+  private maxDecVal: HTMLSpanElement;
 
   constructor(deps: SettingsViewDeps) {
     this.deps = deps;
@@ -43,6 +45,15 @@ export class SettingsView {
         <div class="topbar-title">Settings</div>
       </header>
       <div class="encrypt-body">
+        <div class="settings-title">Main</div>
+        <div class="settings-rows">
+          <label class="setting-row settings-row" id="set-maxdec-row" for="set-maxdec" title="Maximum resolution used when decoding images for viewing (1K–8K, or unlimited = full resolution)">
+            <span>Max decoding resolution</span>
+            <input type="range" id="set-maxdec" min="1" max="9" step="1" value="8" />
+            <span class="setting-val" id="set-maxdec-val">8K</span>
+          </label>
+        </div>
+        <div class="settings-title">Developer</div>
         <div class="settings-rows">
           <label class="setting-row settings-row" id="set-webgpu-row" title="off = Canvas2D rendering">
             <input type="checkbox" id="set-webgpu" />
@@ -66,6 +77,22 @@ export class SettingsView {
     this.bdecRow = this.root.querySelector('#set-browserdecode-row') as HTMLLabelElement;
     this.enc64Box = this.root.querySelector('#set-enable64') as HTMLInputElement;
     this.enc64Row = this.root.querySelector('#set-enable64-row') as HTMLLabelElement;
+
+    // Max decoding resolution slider: 1–8 = cap viewing decode at N K long
+    // edge, 9 = unlimited (full resolution). Persisted in the savegame and
+    // broadcast to every worker's decode path.
+    this.maxDecSlider = this.root.querySelector('#set-maxdec') as HTMLInputElement;
+    this.maxDecVal = this.root.querySelector('#set-maxdec-val') as HTMLSpanElement;
+    this.maxDecSlider.oninput = () => {
+      const v = Number(this.maxDecSlider.value);
+      this.maxDecVal.textContent = v >= MAX_DECODE_RES_UNLIMITED ? 'unlimited' : `${v}K`;
+    };
+    this.maxDecSlider.onchange = () => {
+      const v = Math.min(MAX_DECODE_RES_UNLIMITED, Math.max(1, Math.round(Number(this.maxDecSlider.value))));
+      updateAppSettings({ maxDecodeRes: v });
+      perfLog('settings', { maxDecodeRes: v });
+      void this.deps.worker.setMaxDecodeRes(maxDecodeResPixels(v));
+    };
 
     this.gpuBox.onchange = () => {
       updateAppSettings({ webgpu: this.gpuBox.checked });
@@ -116,5 +143,7 @@ export class SettingsView {
     this.enc64Row.title = avail.memory64
       ? 'off = always use the 32-bit (2 GB capped) JXL encoder, even though this browser supports 64-bit WASM — for testing'
       : 'this browser has no 64-bit WASM support — the 32-bit encoder is always used';
+    this.maxDecSlider.value = String(s.maxDecodeRes);
+    this.maxDecVal.textContent = s.maxDecodeRes >= MAX_DECODE_RES_UNLIMITED ? 'unlimited' : `${s.maxDecodeRes}K`;
   }
 }

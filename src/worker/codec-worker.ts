@@ -20,7 +20,7 @@ import {
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { decodeJxl, decodeJxlWithBackend, encodeJxl, releaseEncoderMemory, buildEncodeAttempts, setNativeJxlEnabled, encodeScaleForPixels, maxEncodePixels, probeEncoder64, setEncoder64Allowed, has64BitEncoder, type RawImage, type JxlEncodeOptions } from '../core/jxl.js';
 
-import { formatForCodec, formatForFileName, VIEW_MAX_LONG_EDGE, type EntryCodec } from '../core/formats.js';
+import { formatForCodec, formatForFileName, type EntryCodec } from '../core/formats.js';
 import { sha256 } from 'hash-wasm';
 import { encodePng } from '../core/png.js';
 import { zeroize } from '../core/bytes.js';
@@ -39,6 +39,9 @@ interface LooseState {
 }
 
 const store = new Map<string, PkgState | LooseState>();
+
+/** Viewing-decode cap (long edge, px) from Settings "Max decoding resolution"; 0 = unlimited (full resolution). */
+let maxDecodeLongEdge = 0;
 
 type Request =
   | { id: number; type: 'importPackage'; packageId: string; raw: ArrayBuffer }
@@ -59,6 +62,7 @@ type Request =
   | { id: number; type: 'buildPackage'; images: PackageImageInput[]; password: Uint8Array; thumbnail?: ArrayBuffer }
   | { id: number; type: 'probeEncoder64' }
   | { id: number; type: 'setEncoder64Allowed'; allowed: boolean }
+  | { id: number; type: 'setMaxDecodeRes'; value: number }
   | { id: number; type: 'resetEncoder' }
   | { id: number; type: 'setNativeJxl'; enabled: boolean }
   | { id: number; type: 'calibrate' }
@@ -294,17 +298,19 @@ async function handle(req: Request): Promise<void> {
       try {
         const t0 = performance.now();
         const fmt = handlerForEntry(req.codec, req.fileName);
-        // VIEWING decode is capped at VIEW_MAX_LONG_EDGE (fit-to-screen, no
-        // zoom): browser decodes downscale inside the accelerated pipeline
-        // (see decodeViaBrowserBitmap); WASM decoders return full-res RGBA,
-        // which is downscaled here so the transfer and the main-thread cache
-        // stay small. Export (decodeAndPng) stays full-resolution.
-        const { image, backend } = await fmt.decode(req.buffer, VIEW_MAX_LONG_EDGE);
+        // VIEWING decode is capped at the Settings "Max decoding resolution"
+        // (0 = unlimited: original resolution). The viewer scales to fit the
+        // window itself (fullscreen or windowed), so the displayed size is
+        // always correct regardless of decode size. Export (decodeAndPng)
+        // always stays full-resolution.
+        const { image, backend } = await fmt.decode(req.buffer, maxDecodeLongEdge > 0 ? maxDecodeLongEdge : undefined);
         const decodeMs = Math.round(performance.now() - t0);
         let img = image;
-        const longEdge = Math.max(img.width, img.height);
-        if (longEdge > VIEW_MAX_LONG_EDGE) {
-          img = downscaleRaw(img, VIEW_MAX_LONG_EDGE / longEdge);
+        if (maxDecodeLongEdge > 0) {
+          const longEdge = Math.max(img.width, img.height);
+          if (longEdge > maxDecodeLongEdge) {
+            img = downscaleRaw(img, maxDecodeLongEdge / longEdge);
+          }
         }
         const data = img.data;
         reply(req.id, { width: img.width, height: img.height, data, backend, decodeMs }, [data.buffer as ArrayBuffer]);
@@ -337,6 +343,11 @@ async function handle(req: Request): Promise<void> {
     case 'setEncoder64Allowed': {
       setEncoder64Allowed(req.allowed);
       reply(req.id, {});
+      return;
+    }
+    case 'setMaxDecodeRes': {
+      maxDecodeLongEdge = Math.max(0, Math.round(req.value));
+      reply(req.id, { value: maxDecodeLongEdge });
       return;
     }
     case 'calibrate': {

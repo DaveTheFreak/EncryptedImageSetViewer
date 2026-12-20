@@ -236,6 +236,14 @@ export class WorkerPool {
     ]).then(() => undefined);
   }
 
+  /** Broadcast the Settings "Max decoding resolution" cap (px, 0 = unlimited) to every worker. */
+  setMaxDecodeRes(value: number): Promise<void> {
+    return Promise.all([
+      this.store.setMaxDecodeRes(value),
+      ...this.compute.map((w) => w.setMaxDecodeRes(value)),
+    ]).then(() => undefined);
+  }
+
   /** Broadcast the Settings "browser decode" toggle to every worker. */
   setNativeJxlEnabled(enabled: boolean): void {
     void this.store.setNativeJxl(enabled).catch(() => undefined);

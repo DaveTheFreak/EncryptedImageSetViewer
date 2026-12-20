@@ -52,6 +52,7 @@ type Request =
   | { id: number; type: 'setNativeJxl'; enabled: boolean }
   | { id: number; type: 'probeEncoder64' }
   | { id: number; type: 'setEncoder64Allowed'; allowed: boolean }
+  | { id: number; type: 'setMaxDecodeRes'; value: number }
   | { id: number; type: 'calibrate' };
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -232,6 +233,11 @@ export class WorkerClient {
   /** Force-allow/disable the 64-bit encoder inside this worker (Settings toggle). */
   setEncoder64Allowed(allowed: boolean): Promise<void> {
     return this.call({ type: 'setEncoder64Allowed', allowed });
+  }
+
+  /** Set the viewing-decode cap (long edge px, 0 = unlimited) inside this worker. */
+  setMaxDecodeRes(value: number): Promise<void> {
+    return this.call({ type: 'setMaxDecodeRes', value });
   }
 
   calibrate(): Promise<{ mpPerSecAtEffort7: number; seconds: number }> {

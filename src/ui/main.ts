@@ -15,7 +15,7 @@ import { ExportSetView } from './export-set-view.js';
 import { SettingsView } from './settings-view.js';
 import { promptPassword, toast } from './password-dialog.js';
 import { perfLog, getPerfLog, getPerfLogText, isDevMode } from './perflog.js';
-import { isBrowserDecodeEnabled, is64BitEncoderEnabled, setFeatureAvailability } from './app-settings.js';
+import { isBrowserDecodeEnabled, is64BitEncoderEnabled, getMaxDecodeRes, maxDecodeResPixels, setFeatureAvailability } from './app-settings.js';
 import { setNativeJxlEnabled, probeNativeJxlDecode, probeEncoder64, setEncoder64Allowed, wasmMemory64Supported } from '../core/jxl.js';
 import { detectWebGpuAvailable } from './renderer.js';
 import { Password } from '../core/kdf.js';
@@ -83,6 +83,10 @@ worker.setNativeJxlEnabled(isBrowserDecodeEnabled());
 const enc64Allowed = is64BitEncoderEnabled();
 setEncoder64Allowed(enc64Allowed);
 void worker.setEncoder64Allowed(enc64Allowed);
+
+// apply the persisted Settings "Max decoding resolution" viewing-decode cap
+// (slider 1–8 = N K long edge, 9 = unlimited -> 0 = no cap) to every worker
+void worker.setMaxDecodeRes(maxDecodeResPixels(getMaxDecodeRes()));
 void (async () => {
   const mainAvail = await probeEncoder64();
   const workerAvail = await worker.probeEncoder64();
