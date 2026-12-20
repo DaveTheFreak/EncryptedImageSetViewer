@@ -13,7 +13,7 @@ describe('app-settings savegame', () => {
     expect(isWebGpuEnabled()).toBe(true);
     expect(isBrowserDecodeEnabled()).toBe(true);
     expect(is64BitEncoderEnabled()).toBe(true);
-    expect(getAppSettings()).toEqual({ webgpu: true, browserDecode: true, enable64: true, maxDecodeRes: 8 });
+    expect(getAppSettings()).toEqual({ webgpu: true, browserDecode: true, enable64: true, maxDecodeRes: 4 });
   });
 
   it('enable64 defaults to ON and persists when toggled', () => {
@@ -37,11 +37,11 @@ describe('app-settings savegame', () => {
     updateAppSettings({ webgpu: false, browserDecode: false });
     expect(isWebGpuEnabled()).toBe(false);
     expect(isBrowserDecodeEnabled()).toBe(false);
-    expect(JSON.parse(localStorage.getItem('jxlp-app-settings-v1')!)).toEqual({ webgpu: false, browserDecode: false, enable64: true, maxDecodeRes: 8 });
+    expect(JSON.parse(localStorage.getItem('jxlp-app-settings-v1')!)).toEqual({ webgpu: false, browserDecode: false, enable64: true, maxDecodeRes: 4 });
   });
 
-  it('maxDecodeRes defaults to 8 (8K) and persists when changed', () => {
-    expect(getMaxDecodeRes()).toBe(8);
+  it('maxDecodeRes defaults to 4 (4K) and persists when changed', () => {
+    expect(getMaxDecodeRes()).toBe(4);
     updateAppSettings({ maxDecodeRes: MAX_DECODE_RES_UNLIMITED });
     expect(getMaxDecodeRes()).toBe(9);
     expect(JSON.parse(localStorage.getItem('jxlp-app-settings-v1')!).maxDecodeRes).toBe(9);
@@ -67,7 +67,7 @@ describe('app-settings savegame', () => {
     localStorage.setItem('jxlp-app-settings-v1', '{not json');
     vi.resetModules();
     const fresh = await import('../src/ui/app-settings.js');
-    expect(fresh.getAppSettings()).toEqual({ webgpu: true, browserDecode: true, enable64: true, maxDecodeRes: 8 });
+    expect(fresh.getAppSettings()).toEqual({ webgpu: true, browserDecode: true, enable64: true, maxDecodeRes: 4 });
     vi.resetModules();
   });
 });

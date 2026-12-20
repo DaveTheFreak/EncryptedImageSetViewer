@@ -5,7 +5,7 @@
  *  - browserDecode:  decode JXL with the browser's native decoder (else WASM)
  *  - enable64:       use the 64-bit (memory64) JXL encoder when the browser
  *                    supports it (else the 32-bit 2 GB-capped one) — default ON
- *  - maxDecodeRes:  viewing-decode cap in K (1–8), 9 = unlimited — default 8 (8K)
+ *  - maxDecodeRes:  viewing-decode cap in K (1–8), 9 = unlimited — default 4 (4K)
  * All three toggles default to ON.
  */
 
@@ -23,7 +23,7 @@ const KEY = 'jxlp-app-settings-v1';
 
 export const MAX_DECODE_RES_UNLIMITED = 9;
 
-const DEFAULTS: AppSettings = { webgpu: true, browserDecode: true, enable64: true, maxDecodeRes: 8 };
+const DEFAULTS: AppSettings = { webgpu: true, browserDecode: true, enable64: true, maxDecodeRes: 4 };
 
 /** Slider value -> viewing-decode long-edge cap in pixels; 0 = no cap. */
 export function maxDecodeResPixels(v: number): number {

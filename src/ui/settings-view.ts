@@ -49,8 +49,8 @@ export class SettingsView {
         <div class="settings-rows">
           <label class="setting-row settings-row" id="set-maxdec-row" for="set-maxdec" title="Maximum resolution used when decoding images for viewing (1K–8K, or unlimited = full resolution)">
             <span>Max decoding resolution</span>
-            <input type="range" id="set-maxdec" min="1" max="9" step="1" value="8" />
-            <span class="setting-val" id="set-maxdec-val">8K</span>
+            <input type="range" id="set-maxdec" min="1" max="9" step="1" value="4" />
+            <span class="setting-val" id="set-maxdec-val">4K</span>
           </label>
         </div>
         <div class="settings-title">Developer</div>
