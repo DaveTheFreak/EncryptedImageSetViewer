@@ -336,6 +336,14 @@ async function createWebGPURenderer(canvas: HTMLCanvasElement, onGpuError?: (err
     perfLog('webgpu-uncaptured-error', { msg: String((e.error as Error | undefined)?.message ?? e.error).slice(0, 200) });
     onGpuError?.(e.error);
   };
+  // Device loss (e.g. OS reclaims GPU memory while another app renders) does
+  // NOT fire uncapturederror — without this, every queue op silently no-ops
+  // and the canvas stays cleared (white) with nothing in the perf log.
+  device.lost.then((info) => {
+    gpuFailed = true;
+    perfLog('webgpu-device-lost', { reason: info.reason, msg: String(info.message).slice(0, 200) });
+    onGpuError?.(new Error(`WebGPU device lost: ${info.message || info.reason}`));
+  });
   // Always use the browser's preferred canvas format: on HDR/10-bit displays
   // the browser picks the right target itself, and forcing rgba16float made
   // the canvas render black on some HDR setups.

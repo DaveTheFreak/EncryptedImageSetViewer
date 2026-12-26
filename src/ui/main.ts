@@ -463,6 +463,11 @@ async function resolvePasswords(): Promise<void> {
         } else if (e.code === 'malformed') {
           pkg.status = 'error';
           pkg.errorMessage = 'Malformed package';
+        } else {
+          // transient error (e.g. KDF out of memory under load) — must not be
+          // swallowed silently, or the prompt loop looks like a wrong password
+          perfLog('tryPassword-error', { pkg: pkg.id, msg: String(e?.message ?? e).slice(0, 160) });
+          mainView.flashWrongPassword(pkg);
         }
       }
     }
@@ -516,6 +521,9 @@ async function unlockPackage(pkg: PackageView): Promise<void> {
         mainView.renderPackageList();
         return;
       }
+      if (e.code !== 'auth') {
+        perfLog('tryPassword-error', { pkg: pkg.id, msg: String(e?.message ?? e).slice(0, 160) });
+      }
       // auth failure: keep locked, fall through to prompt
     }
   }
@@ -545,6 +553,9 @@ async function unlockPackage(pkg: PackageView): Promise<void> {
       pkg.status = 'error';
       pkg.errorMessage = 'Malformed package';
     } else {
+      if (e.code !== 'auth') {
+        perfLog('tryPassword-error', { pkg: pkg.id, msg: String(e?.message ?? e).slice(0, 160) });
+      }
       mainView.flashWrongPassword(pkg);
     }
     mainView.renderPackageList();

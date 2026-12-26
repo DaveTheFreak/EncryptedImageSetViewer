@@ -12,6 +12,35 @@ import { setNativeJxlEnabled as setNativeJxlEnabledMain, setEncoder64Allowed as 
 import { toast } from './password-dialog.js';
 import { perfLog } from './perflog.js';
 
+/**
+ * Best-effort on-disk location of this origin's browser storage, per browser
+ * family. A web page cannot open folders itself, so Settings shows these paths
+ * as text. The IndexedDB folder name is derived from the origin (host:port).
+ */
+function browserSaveFileLocation(): string[] {
+  const originDir = location.origin.replace(/^[a-z]+:\/\//i, '').replace(/:/g, '_'); // e.g. http_localhost_4173
+  if (/Firefox\//i.test(navigator.userAgent)) {
+    const ffOrigin = location.origin.replace(':', '+++');
+    return [
+      `Sets (IndexedDB "jxlp-session"):  %APPDATA%\\Mozilla\\Firefox\\Profiles\\<profile>\\storage\\default\\${ffOrigin}\\idb\\`,
+      `Settings (localStorage):  %APPDATA%\\Mozilla\\Firefox\\Profiles\\<profile>\\storage.sqlite`,
+      '',
+      'Close the browser before copying these files — they are locked while it runs.',
+    ];
+  }
+  const brave = (navigator as unknown as { brave?: unknown }).brave;
+  let profile: string;
+  if (/Edg\//.test(navigator.userAgent)) profile = '%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default';
+  else if (brave) profile = '%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default';
+  else profile = '%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default'; // Chrome + most Chromium browsers
+  return [
+    `Sets (IndexedDB "jxlp-session"):  ${profile}\\IndexedDB\\${originDir}.indexeddb.leveldb\\`,
+    `Settings (localStorage):  ${profile}\\Local Storage\\leveldb\\`,
+    '',
+    'Close the browser before copying these files — they are locked while it runs.',
+  ];
+}
+
 export interface SettingsViewDeps {
   worker: WorkerPool;
   isActive: () => boolean;
@@ -53,6 +82,19 @@ export class SettingsView {
             <span class="setting-val" id="set-maxdec-val">4K</span>
           </label>
         </div>
+        <div class="settings-title">Save-files</div>
+        <div class="settings-rows">
+          <div class="setting-row settings-row" id="set-saves-loc-row">
+            <span>Browser save-file location</span>
+            <button class="btn small" id="set-saves-loc" type="button">Show</button>
+          </div>
+          <p class="hint hidden" id="saves-loc-text"></p>
+          <div class="setting-row settings-row" id="set-saves-del-row">
+            <span>Delete all save-files</span>
+            <button class="btn small" id="set-saves-del" type="button" style="color: var(--danger)">Delete</button>
+          </div>
+          <p class="hint">Deletes this app's encrypted sets, thumbnails and settings from this browser profile. Open sets are lost — passwords are never stored.</p>
+        </div>
         <div class="settings-title">Developer</div>
         <div class="settings-rows">
           <label class="setting-row settings-row" id="set-webgpu-row" title="off = Canvas2D rendering">
@@ -92,6 +134,28 @@ export class SettingsView {
       updateAppSettings({ maxDecodeRes: v });
       perfLog('settings', { maxDecodeRes: v });
       void this.deps.worker.setMaxDecodeRes(maxDecodeResPixels(v));
+    };
+
+    // Save-files: show this origin's on-disk storage location as text (a web
+    // page cannot open folders), and wipe everything this app stored here.
+    const locBtn = this.root.querySelector('#set-saves-loc') as HTMLButtonElement;
+    const locText = this.root.querySelector('#saves-loc-text') as HTMLParagraphElement;
+    locBtn.onclick = () => {
+      if (!locText.classList.contains('hidden')) {
+        locText.classList.add('hidden');
+        locBtn.textContent = 'Show';
+        return;
+      }
+      locText.textContent = browserSaveFileLocation().join('\n');
+      locText.classList.remove('hidden');
+      locBtn.textContent = 'Hide';
+    };
+    const delBtn = this.root.querySelector('#set-saves-del') as HTMLButtonElement;
+    delBtn.onclick = () => {
+      if (!confirm('Delete all save-files of this app from this browser profile?\n\nEncrypted sets, cached thumbnails and settings will be removed. Open sets are lost — passwords are never stored.')) return;
+      try { localStorage.removeItem('jxlp-app-settings-v1'); } catch { /* ignore */ }
+      try { indexedDB.deleteDatabase('jxlp-session'); } catch { /* ignore */ }
+      location.reload();
     };
 
     this.gpuBox.onchange = () => {

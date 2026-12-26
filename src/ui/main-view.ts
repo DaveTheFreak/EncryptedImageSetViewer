@@ -715,19 +715,22 @@ export class MainView {
     const box = canvas.parentElement!;
     const bw = box.clientWidth || 240;
     const bh = box.clientHeight || 135;
-    canvas.width = bw;
-    canvas.height = bh;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const scale = Math.max(bw / img.width, bh / img.height);
-    const dw = img.width * scale;
-    const dh = img.height * scale;
+    // Rasterize into the temp canvas FIRST: resizing the box canvas clears it,
+    // so doing that before the tmp exists would blank the thumbnail whenever
+    // the 2D context allocation fails (memory pressure).
     const tmp = document.createElement('canvas');
     tmp.width = img.width;
     tmp.height = img.height;
     const tctx = tmp.getContext('2d');
     if (!tctx) return;
     tctx.putImageData(new ImageData(img.data as Uint8ClampedArray<ArrayBuffer>, img.width, img.height), 0, 0);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    canvas.width = bw;
+    canvas.height = bh;
+    const scale = Math.max(bw / img.width, bh / img.height);
+    const dw = img.width * scale;
+    const dh = img.height * scale;
     ctx.drawImage(tmp, (bw - dw) / 2, (bh - dh) / 2, dw, dh);
   }
 
@@ -810,13 +813,25 @@ export class MainView {
     const si = this.selectedIds.indexOf(packageId);
     if (si >= 0) this.selectedIds.splice(si, 1);
     if (this.selection?.packageId === packageId) {
-      // invalidate any in-flight showImage for the removed set (clearViewer
-      // bumps showSeq), then display the next remaining selected set, if any
-      this.clearViewer();
       const next = this.selectedIds.map((id) => this.deps.packages.find((p) => p.id === id)).find((p) => p && p.status === 'open');
       if (next) {
+        // surgical invalidation only: bump showSeq so an in-flight showImage
+        // for the removed set can no longer paint, and clear the current
+        // display — but keep every OTHER set's cache, remembered position and
+        // thumbnail (clearViewer would reset all of them to image 1/default)
+        this.showSeq++;
+        this.selection = null;
+        this.currentImage = null;
+        this.lastRendered = null;
+        this.renderer?.clear();
+        this.viewerEl.classList.remove('busy');
+        this.nameEl.textContent = '';
+        this.counterEl.textContent = '';
+        this.updateNavButtons(null, 0);
         this.deps.onSelectPackage(next);
         void this.showPackage(next);
+      } else {
+        this.clearViewer(); // last set removed: nothing left to preserve
       }
     }
   }

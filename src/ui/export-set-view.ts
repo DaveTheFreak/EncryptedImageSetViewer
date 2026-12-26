@@ -8,6 +8,7 @@
 import type { WorkerPool } from './worker-pool.js';
 import type { PackageView } from './state.js';
 import { promptPassword, toast } from './password-dialog.js';
+import { perfLog } from './perflog.js';
 import { extensionForCodec, formatForCodec } from '../core/formats.js';
 import type { EntryCodec } from '../core/package.js';
 
@@ -231,7 +232,12 @@ export class ExportSetView {
             toast('Malformed package');
             return;
           }
-          toast('Wrong password, try again');
+          if (e.code !== 'auth') {
+            perfLog('tryPassword-error', { pkg: file.name, msg: String(e?.message ?? e).slice(0, 160) });
+            toast(`Unlock failed: ${e.message} — try again`);
+          } else {
+            toast('Wrong password, try again');
+          }
         }
       }
 
