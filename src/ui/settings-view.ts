@@ -152,8 +152,13 @@ export class SettingsView {
     };
     const delBtn = this.root.querySelector('#set-saves-del') as HTMLButtonElement;
     delBtn.onclick = () => {
-      if (!confirm('Delete all save-files of this app from this browser profile?\n\nEncrypted sets, cached thumbnails and settings will be removed. Open sets are lost — passwords are never stored.')) return;
-      try { localStorage.removeItem('jxlp-app-settings-v1'); } catch { /* ignore */ }
+      if (!confirm('Delete all save-files of this app from this browser profile?\n\nEncrypted sets, cached thumbnails, settings and logs will be removed. Open sets are lost — passwords are never stored.')) return;
+      try {
+        // every key this app writes (settings, sort prefs, perflog, ...) — not just one
+        for (const k of Object.keys(localStorage)) {
+          if (k.startsWith('jxlp-')) localStorage.removeItem(k);
+        }
+      } catch { /* ignore */ }
       try { indexedDB.deleteDatabase('jxlp-session'); } catch { /* ignore */ }
       location.reload();
     };

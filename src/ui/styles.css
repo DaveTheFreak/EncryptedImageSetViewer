@@ -280,7 +280,7 @@ html, body {
 
 /* Settings window (File > Settings) */
 .settings-title { font-weight: 600; color: var(--muted); font-size: 13px; margin: 14px 0 0; }
-.settings-rows { display: flex; flex-direction: column; gap: 10px; margin: 12px 0 14px; }
+.settings-rows { display: flex; flex-direction: column; gap: 14px; margin: 12px 0 14px; }
 .settings-row { flex-direction: row; align-items: center; gap: 10px; cursor: pointer; }
 .settings-row input[type='range'] { flex: 1 1 auto; }
 #saves-loc-text { white-space: pre-line; user-select: all; }
@@ -404,8 +404,10 @@ html, body {
 .enc-size { color: var(--muted); font-size: 12px; }
 .enc-controls { display: flex; gap: 4px; }
 
-.settings { display: flex; flex-direction: column; gap: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+.settings { display: flex; flex-direction: column; gap: 14px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
 .setting { display: flex; align-items: center; gap: 10px; font-size: 14px; }
+/* JXL options sub-block (Lossless/Quality/Effort/Re-encode all): same vertical rhythm as .settings */
+#jxl-options { display: flex; flex-direction: column; gap: 14px; }
 .setting select { margin-left: 6px; }
 .setting input[type="range"] { flex: 1 1 auto; }
 .setting-val { min-width: 2.5em; text-align: right; color: var(--muted); }

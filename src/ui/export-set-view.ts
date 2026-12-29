@@ -233,7 +233,8 @@ export class ExportSetView {
             return;
           }
           if (e.code !== 'auth') {
-            perfLog('tryPassword-error', { pkg: file.name, msg: String(e?.message ?? e).slice(0, 160) });
+            // perflog must never contain file names (see perflog.ts header) — log a generic tag
+            perfLog('tryPassword-error', { pkg: 'export-set', msg: String(e?.message ?? e).slice(0, 160) });
             toast(`Unlock failed: ${e.message} — try again`);
           } else {
             toast('Wrong password, try again');

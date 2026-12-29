@@ -63,12 +63,40 @@ function isAcceptedImage(name: string): boolean {
   return formatForFileName(name)?.accepted ?? false;
 }
 
+/**
+ * Edit Set + "Convert to JPEG XL": decide whether existing set entries must
+ * be re-encoded or can be reused bit-exact.
+ *  - not an edit, or mode != jxl, or the user ticked "re-encode all" → as-is
+ *  - existing entries are all JXL → reuse them, only new files are encoded
+ *  - existing entries include a non-JXL format AND new files are added →
+ *    forced re-encode of everything (a set must stay single-format; only an
+ *    all-JXL set can mix source formats, so everything must become JXL)
+ *  - no new files (pure reorder/trim) → reuse as-is
+ */
+export function resolveReencodeAll(
+  mode: string,
+  isEdit: boolean,
+  reEncodeAll: boolean,
+  images: { file: File | null; entry?: { codec?: EntryCodec } }[],
+): { reEncodeAll: boolean; forced: boolean } {
+  if (!isEdit || mode !== 'jxl' || reEncodeAll) return { reEncodeAll, forced: false };
+  const existing = images.filter((im) => im.entry);
+  if (existing.length === 0) return { reEncodeAll: false, forced: false };
+  const newFiles = images.filter((im) => !im.entry);
+  const allJxl = existing.every((im) => (im.entry?.codec ?? 'jxl') === 'jxl');
+  if (allJxl) return { reEncodeAll: false, forced: false };
+  if (newFiles.length > 0) return { reEncodeAll: true, forced: true };
+  return { reEncodeAll: false, forced: false };
+}
+
 export class EncryptView {
   readonly root: HTMLDivElement;
   private deps: EncryptViewDeps;
   private images: PendingImage[] = [];
-  /** Image-list sort mode in Encrypt/Edit Set (persisted; only Name/Date — no "Added" here). */
-  private imgSortMode: 'name' | 'date' = 'name';
+  /** Image-list sort mode in Encrypt/Edit Set (persisted; Manual/Name/Date — no "Added" here). */
+  private imgSortMode: 'manual' | 'name' | 'date' = 'manual';
+  /** Snapshot of the image ids in Manual order, so switching Name/Date -> Manual restores it. Cleared with the list. */
+  private manualOrder: number[] | null = null;
   /** Index into images[] used as the package thumbnail (default: first image). */
   private thumbIndex = 0;
   private listEl: HTMLUListElement;
@@ -86,7 +114,10 @@ export class EncryptView {
   private effortRow: HTMLLabelElement;
   private effortSlider: HTMLInputElement;
   private effortVal: HTMLSpanElement;
-  private effortHint: HTMLParagraphElement;
+  private reencodeRow: HTMLLabelElement;
+  private reencodeBox: HTMLInputElement;
+  private reencodeHint: HTMLParagraphElement;
+  private reencodeForced = false;
   private qualityVal: HTMLSpanElement;
   private estEl: HTMLDivElement;
   private warnEl: HTMLDivElement;
@@ -120,7 +151,8 @@ export class EncryptView {
           <span id="list-count"></span>
           <span id="thumb-label" class="hint"></span>
           <select id="img-sort" class="btn small" title="Sort images">
-            <option value="name" selected>Name</option>
+            <option value="manual" selected>Manual</option>
+            <option value="name">Name</option>
             <option value="date">Date</option>
           </select>
           <button id="clear-btn" class="btn small">Clear selection</button>
@@ -134,7 +166,7 @@ export class EncryptView {
             </select>
           </label>
           <div id="jxl-options">
-            <label class="setting" for="jxl-lossless">
+            <label class="setting" for="jxl-lossless" title="Lossless = bit-exact original quality, bigger files. Uncheck for lossy encoding with the Quality slider (1–99).">
               <input type="checkbox" id="jxl-lossless" checked />
               <span>Lossless</span>
             </label>
@@ -143,13 +175,17 @@ export class EncryptView {
               <input type="range" id="jxl-quality" min="1" max="99" value="90" />
               <span class="setting-val" id="jxl-quality-val">90</span>
             </label>
-            <label class="setting" id="jxl-effort-row" for="jxl-effort">
+            <label class="setting" id="jxl-effort-row" for="jxl-effort" title="Effort = how hard the encoder tries (1–9): higher gives smaller files but takes longer — high values can take minutes or make the app unresponsive. The value shown during export is the one used. (Green = fast, yellow = slower, red = very slow.) The only automatic adjustment: without 64-bit JXL encoder support, images beyond ~20 megapixels are downscaled and a warning is shown below.">
               <span>Effort</span>
               <input type="range" id="jxl-effort" min="1" max="9" value="3" />
               <span class="setting-val effort-green" id="jxl-effort-val">3</span>
             </label>
+            <label class="setting hidden" id="jxl-reencode-row" for="jxl-reencode" title="Off (default): images already in the set are kept bit-exact — only newly added images are encoded to JPEG XL. On: every image, including existing set images, is encoded again.">
+              <input type="checkbox" id="jxl-reencode" />
+              <span>Re-encode all</span>
+            </label>
+            <p class="hint hidden" id="jxl-reencode-hint">This set contains non-JPEG XL images and new files were added — to keep one file type per set, ALL images must be re-encoded to JPEG XL.</p>
           </div>
-          <p class="hint" id="jxl-effort-hint">Effort = how hard the encoder tries (1–9): higher gives smaller files but takes longer — high values can take minutes or make the app unresponsive for a while. The value shown during export is the one used. (Green = fast, yellow = slower, red = very slow.) The only automatic adjustment: without 64-bit JXL encoder support, images beyond ~20 megapixels are downscaled and a warning is shown below.</p>
         </div>
         <div id="est-size" class="hint"></div>
         <div id="est-warn" class="est-warn hidden"></div>
@@ -183,7 +219,9 @@ export class EncryptView {
     this.effortRow = this.root.querySelector('#jxl-effort-row') as HTMLLabelElement;
     this.effortSlider = this.root.querySelector('#jxl-effort') as HTMLInputElement;
     this.effortVal = this.root.querySelector('#jxl-effort-val') as HTMLSpanElement;
-    this.effortHint = this.root.querySelector('#jxl-effort-hint') as HTMLParagraphElement;
+    this.reencodeRow = this.root.querySelector('#jxl-reencode-row') as HTMLLabelElement;
+    this.reencodeBox = this.root.querySelector('#jxl-reencode') as HTMLInputElement;
+    this.reencodeHint = this.root.querySelector('#jxl-reencode-hint') as HTMLParagraphElement;
     this.estEl = this.root.querySelector('#est-size') as HTMLDivElement;
     this.warnEl = this.root.querySelector('#est-warn') as HTMLDivElement;
     this.errEl = this.root.querySelector('#est-err') as HTMLDivElement;
@@ -194,12 +232,10 @@ export class EncryptView {
     });
     // Lossless checked -> quality row hidden; unchecked -> slider sets the lossy quality
     this.losslessBox.addEventListener('change', () => {
-      // lossless -> effort slider; lossy -> quality slider
+      // lossless -> effort slider; lossy -> quality slider PLUS effort slider
+      // (the encoder applies effort in lossy mode as well)
       this.qualityRow.classList.toggle('hidden', this.losslessBox.checked);
       this.qualitySlider.disabled = this.losslessBox.checked;
-      this.effortRow.classList.toggle('hidden', !this.losslessBox.checked);
-      this.effortSlider.disabled = !this.losslessBox.checked;
-      this.effortHint.classList.toggle('hidden', !this.losslessBox.checked);
       this.updateEstimate();
     });
     this.qualitySlider.addEventListener('input', () => {
@@ -222,6 +258,7 @@ export class EncryptView {
       this.jxlOptions.classList.toggle('hidden', this.modeSel.value !== 'jxl');
       this.updateEstimate();
       this.updateTypeError();
+      this.updateReencode();
     });
 
     (this.root.querySelector('#back-btn') as HTMLButtonElement).addEventListener('click', () => this.deps.onBack());
@@ -247,17 +284,33 @@ export class EncryptView {
 
     (this.root.querySelector('#clear-btn') as HTMLButtonElement).addEventListener('click', () => {
       this.images = [];
+      this.manualOrder = null;
       this.thumbIndex = 0;
       this.renderList();
     });
     const imgSortEl = this.root.querySelector('#img-sort') as HTMLSelectElement;
     try {
       const saved = localStorage.getItem('jxlp-img-sort');
-      if (saved === 'date' || saved === 'name') this.imgSortMode = saved;
+      if (saved === 'manual' || saved === 'name' || saved === 'date') this.imgSortMode = saved;
     } catch { /* ignore */ }
     imgSortEl.value = this.imgSortMode;
     imgSortEl.addEventListener('change', () => {
-      this.imgSortMode = imgSortEl.value === 'date' ? 'date' : 'name';
+      const prev = this.imgSortMode;
+      this.imgSortMode = imgSortEl.value === 'date' ? 'date' : imgSortEl.value === 'name' ? 'name' : 'manual';
+      // leaving Manual: snapshot the current order so going back restores it
+      if (prev === 'manual' && this.imgSortMode !== 'manual') {
+        this.manualOrder = this.images.map((im) => im.id);
+      }
+      // switching TO Manual: restore the snapshot once (not on every later
+      // add/remove — applyImageSort's manual branch must stay a no-op, or it
+      // would undo manual reordering done after the restore)
+      if (this.imgSortMode === 'manual' && this.manualOrder) {
+        const rank = new Map(this.manualOrder.map((id, i) => [id, i]));
+        const thumbId = this.images[this.thumbIndex]?.id;
+        this.images.sort((a, b) => (rank.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.id) ?? Number.MAX_SAFE_INTEGER));
+        const ti = this.images.findIndex((im) => im.id === thumbId);
+        this.thumbIndex = ti >= 0 ? ti : 0;
+      }
       try {
         localStorage.setItem('jxlp-img-sort', this.imgSortMode);
       } catch { /* ignore */ }
@@ -268,6 +321,7 @@ export class EncryptView {
 
   reset(): void {
     this.images = [];
+    this.manualOrder = null;
     this.thumbIndex = 0;
     this.editSource = null;
     this.cancelRequested = false;
@@ -276,6 +330,11 @@ export class EncryptView {
     this.cancelBtn.classList.add('hidden');
     this.modeSel.value = 'store';
     this.jxlOptions.classList.add('hidden');
+    this.reencodeRow.classList.add('hidden');
+    this.reencodeBox.checked = false;
+    this.reencodeBox.disabled = false;
+    this.reencodeForced = false;
+    this.reencodeHint.classList.add('hidden');
     this.losslessBox.checked = true;
     this.qualityRow.classList.add('hidden');
     this.qualitySlider.value = '90';
@@ -286,7 +345,6 @@ export class EncryptView {
     this.effortSlider.disabled = false;
     this.effortVal.textContent = '3';
     this.effortVal.className = 'setting-val effort-green';
-    this.effortHint.classList.remove('hidden');
     this.estEl.textContent = '';
     this.warnEl.textContent = '';
     this.warnEl.classList.add('hidden');
@@ -320,7 +378,7 @@ export class EncryptView {
     this.jxlOptions.classList.add('hidden');
     (this.root.querySelector('.topbar-title') as HTMLDivElement).textContent = `Edit Set — ${src.fileName}`;
     (this.root.querySelector('#encrypt-info') as HTMLParagraphElement).textContent =
-      `How it works: the current ${src.count} images of "${src.fileName}" are listed below (marked "in set" — they are reused bit-exact, no re-encode). Drop or pick more images to append them, reorder with drag or ↑/↓, optionally sort by name, pick a thumbnail (★), then Export .jxlp to download the updated package (the set's password is reused automatically — tick the option below to set a new one). Mode defaults to "Save in place" so existing images are kept bit-exact; switch to "Convert to JPEG XL" to re-encode everything (this also allows mixing file types, since all become JXL). To change the file on disk, use Refresh/Import on the downloaded file.`;
+      `How it works: the current ${src.count} images of "${src.fileName}" are listed below (marked "in set" — they are reused bit-exact, no re-encode). Drop or pick more images to append them, reorder with drag or ↑/↓, optionally sort by name, pick a thumbnail (★), then Export .jxlp to download the updated package (the set's password is reused automatically — tick the option below to set a new one). Mode defaults to "Save in place" so existing images are kept bit-exact; switch to "Convert to JPEG XL": only newly added images are encoded (existing JXL images stay untouched unless you tick Re-encode all), and mixing file types is then allowed since all new images become JXL. To change the file on disk, use Refresh/Import on the downloaded file.`;
     this.renderList();
   }
 
@@ -345,9 +403,10 @@ export class EncryptView {
     const thumbId = this.images[this.thumbIndex]?.id;
     if (this.imgSortMode === 'date') {
       this.images.sort((a, b) => ((a.date ?? 0) - (b.date ?? 0)) || a.fileName.localeCompare(b.fileName, undefined, { numeric: true }));
-    } else {
+    } else if (this.imgSortMode === 'name') {
       this.images.sort((a, b) => a.fileName.localeCompare(b.fileName, undefined, { numeric: true }));
-    }
+    } // 'manual': keep the current (drag/arrow) order — no sorting here; the
+      // snapshot is applied once in the sort-mode change handler
     const ti = this.images.findIndex((im) => im.id === thumbId);
     this.thumbIndex = ti >= 0 ? ti : 0;
     this.renderList();
@@ -359,6 +418,33 @@ export class EncryptView {
    * greyed out; in "Convert to JPEG XL" mode everything becomes JXL, so the
    * banner is hidden and the button stays usable.
    */
+  /**
+   * Edit Set + "Convert to JPEG XL": show the "Re-encode all" checkbox and
+   * force it on when the set holds non-JXL entries and new files were added
+   * (only an all-JXL set can mix source formats).
+   */
+  private updateReencode(): void {
+    const isEditJxl = this.editSource !== null && this.modeSel.value === 'jxl';
+    this.reencodeRow.classList.toggle('hidden', !isEditJxl);
+    if (!isEditJxl) {
+      this.reencodeHint.classList.add('hidden');
+      return;
+    }
+    const { forced } = resolveReencodeAll(this.modeSel.value, true, this.reencodeBox.checked, this.images);
+    if (forced) {
+      this.reencodeForced = true;
+      this.reencodeBox.checked = true;
+      this.reencodeBox.disabled = true;
+      this.reencodeHint.classList.remove('hidden');
+    } else {
+      // un-force: release the checkbox and clear the auto-set tick
+      if (this.reencodeForced) this.reencodeBox.checked = false;
+      this.reencodeForced = false;
+      this.reencodeBox.disabled = false;
+      this.reencodeHint.classList.add('hidden');
+    }
+  }
+
   private updateTypeError(): void {
     const codecs = [...new Set(this.images.map((im) => (im.entry?.codec ?? codecFromFileName(im.fileName))))];
     const mixed = this.modeSel.value !== 'jxl' && codecs.length > 1;
@@ -578,6 +664,7 @@ export class EncryptView {
     });
     this.updateEstimate();
     this.updateTypeError();
+    this.updateReencode();
   }
 
   private async export(): Promise<void> {
@@ -625,6 +712,9 @@ export class EncryptView {
     this.cancelBtn.classList.remove('hidden');
     try {
       const mode: EstimateMode = this.modeSel.value === 'jxl' ? 'jxl' : 'store';
+      // Edit Set: unless "re-encode all" is on (or forced), existing entries
+      // that are already JXL are reused bit-exact — only new files are encoded
+      const { reEncodeAll } = resolveReencodeAll(this.modeSel.value, this.editSource !== null, this.reencodeBox.checked, this.images);
       const lossless = this.losslessBox.checked;
       const quality = Number(this.qualitySlider.value);
       const options = {
@@ -651,8 +741,16 @@ export class EncryptView {
             encoded.push({ name: base, fileName: im.fileName, codec, data: new Uint8Array(buffer) });
             continue;
           }
-          // "Convert to JPEG XL" in Edit Set: re-encode the stored entry, exactly
-          // like a newly added file in Encrypt Set
+          // "Convert to JPEG XL" in Edit Set: an entry that is ALREADY JXL is
+          // reused bit-exact unless "re-encode all" is on — no decode, no re-encode
+          if (!reEncodeAll && im.entry.codec === 'jxl') {
+            this.statusEl.textContent = `Reusing ${i + 1}/${this.images.length}: ${im.fileName} (already JXL)`;
+            const { buffer, codec } = await this.deps.worker.decryptEntryStored(im.entry.packageId, im.entry.index);
+            encoded.push({ name: base, fileName: im.fileName, codec, data: new Uint8Array(buffer) });
+            continue;
+          }
+          // otherwise re-encode the stored entry, exactly like a newly added
+          // file in Encrypt Set
           this.statusEl.textContent = `Decrypting ${i + 1}/${this.images.length}: ${im.fileName}`;
           ({ buffer: srcRaw } = await this.deps.worker.decryptEntryStored(im.entry.packageId, im.entry.index));
         } else if (mode === 'store') {
