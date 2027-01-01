@@ -10,8 +10,10 @@
  */
 
 const DB_NAME = 'jxlp-session';
-const BLOBS = 'blobs'; // fingerprint -> ArrayBuffer (encrypted package bytes)
-const META = 'meta';   // fingerprint -> SessionMeta
+const DB_VERSION = 2;
+const BLOBS = 'blobs';   // fingerprint -> { fp, blob (encrypted package bytes), handle? }
+const META = 'meta';     // fingerprint -> SessionMeta
+const FOLDERS = 'folders'; // folder id -> FolderRecord
 
 export interface SessionMeta {
   fingerprint: string; // sha256 hex of the package bytes — stable across sessions
@@ -32,6 +34,16 @@ export interface SessionMeta {
    * key — unlocks with the same password, deleted with the set's record.
    */
   curThumb?: string;
+  /** Folder this set belongs to (folders store), if any. */
+  folderId?: string | null;
+}
+
+/** A folder in the packages list (pure grouping — holds no image data). Folders nest via parentId. */
+export interface FolderRecord {
+  id: string;
+  name: string;
+  collapsed: boolean;
+  parentId?: string | null;
 }
 
 /** One shared connection for the whole session — opening IDB per write made navigation janky. */
@@ -39,11 +51,12 @@ let dbPromise: Promise<IDBDatabase> | null = null;
 function openDb(): Promise<IDBDatabase> {
   if (!dbPromise) {
     dbPromise = new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, 1);
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(BLOBS)) db.createObjectStore(BLOBS, { keyPath: 'fp' });
         if (!db.objectStoreNames.contains(META)) db.createObjectStore(META, { keyPath: 'fingerprint' });
+        if (!db.objectStoreNames.contains(FOLDERS)) db.createObjectStore(FOLDERS, { keyPath: 'id' });
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
@@ -114,5 +127,24 @@ export async function clearAll(): Promise<void> {
   try {
     await withStore(BLOBS, 'readwrite', (s) => s.clear());
     await withStore(META, 'readwrite', (s) => s.clear());
+    await withStore(FOLDERS, 'readwrite', (s) => s.clear());
   } catch { /* best effort */ }
+}
+
+export async function putFolder(rec: FolderRecord): Promise<void> {
+  await withStore(FOLDERS, 'readwrite', (s) => s.put(rec));
+}
+
+export async function deleteFolder(id: string): Promise<void> {
+  try {
+    await withStore(FOLDERS, 'readwrite', (s) => s.delete(id));
+  } catch { /* best effort */ }
+}
+
+export async function getAllFolders(): Promise<FolderRecord[]> {
+  try {
+    return await withStore<FolderRecord[]>(FOLDERS, 'readonly', (s) => s.getAll());
+  } catch {
+    return [];
+  }
 }

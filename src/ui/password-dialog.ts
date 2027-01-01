@@ -104,6 +104,89 @@ let textOverlay: HTMLDivElement | null = null;
 let textInput: HTMLInputElement | null = null;
 let activeTextResolve: ((v: string | null) => void) | null = null;
 
+/** In-app confirm pop-up (same modal style as the other dialogs — no native browser confirm). Resolves false on cancel/Escape/backdrop. */
+export function confirmDialog(message: string, action = 'Delete'): Promise<boolean> {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    overlay.innerHTML = `
+      <div class="modal-box">
+        <div class="modal-title">Confirm</div>
+        <p class="hint confirm-msg"></p>
+        <div class="modal-buttons">
+          <button class="btn primary"></button>
+          <button class="btn">Cancel</button>
+        </div>
+      </div>`;
+    (overlay.querySelector('.confirm-msg') as HTMLParagraphElement).textContent = message;
+    const [ok, cancel] = overlay.querySelectorAll('.btn');
+    (ok as HTMLButtonElement).textContent = action;
+    document.body.append(overlay);
+    let done = false;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') finish(false);
+    };
+    const finish = (v: boolean) => {
+      if (done) return;
+      done = true;
+      document.removeEventListener('keydown', onKey);
+      overlay.remove();
+      resolve(v);
+    };
+    ok.addEventListener('click', () => finish(true));
+    cancel.addEventListener('click', () => finish(false));
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) finish(false); });
+    document.addEventListener('keydown', onKey);
+  });
+}
+
+/**
+ * In-app choice pop-up with arbitrary option buttons (same modal style).
+ * Resolves the clicked option index; null on extra Cancel button/backdrop/Escape.
+ * Pass showCancel=false to offer only the given options.
+ */
+export function choiceDialog(title: string, message: string, options: string[], showCancel = true): Promise<number | null> {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    overlay.innerHTML = `
+      <div class="modal-box">
+        <div class="modal-title"></div>
+        <p class="hint confirm-msg"></p>
+        <div class="modal-buttons"></div>
+      </div>`;
+    (overlay.querySelector('.modal-title') as HTMLDivElement).textContent = title;
+    (overlay.querySelector('.confirm-msg') as HTMLParagraphElement).textContent = message;
+    const buttons = overlay.querySelector('.modal-buttons') as HTMLDivElement;
+    let done = false;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') finish(null); };
+    const finish = (v: number | null) => {
+      if (done) return;
+      done = true;
+      document.removeEventListener('keydown', onKey);
+      overlay.remove();
+      resolve(v);
+    };
+    options.forEach((label, i) => {
+      const b = document.createElement('button');
+      b.className = 'btn' + (i === 0 ? ' primary' : '');
+      b.textContent = label;
+      b.addEventListener('click', () => finish(i));
+      buttons.append(b);
+    });
+    if (showCancel) {
+      const cancel = document.createElement('button');
+      cancel.className = 'btn';
+      cancel.textContent = 'Cancel';
+      cancel.addEventListener('click', () => finish(null));
+      buttons.append(cancel);
+    }
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) finish(null); });
+    document.addEventListener('keydown', onKey);
+    document.body.append(overlay);
+  });
+}
+
 /** Prompt for a text value (e.g. the package file name), pre-filled with a suggestion. Null on cancel. */
 export function promptText(message: string, suggestion: string): Promise<string | null> {
   if (!textOverlay) {

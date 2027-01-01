@@ -28,3 +28,12 @@ export interface ViewerSelection {
   packageId: string;
   index: number;
 }
+
+/** A folder grouping sets in the packages list (no image data — name + collapsed state only). Folders nest via parentId. */
+export interface FolderView {
+  id: string;
+  name: string;
+  collapsed: boolean;
+  /** Parent folder id; null/undefined for top-level folders. */
+  parentId?: string | null;
+}

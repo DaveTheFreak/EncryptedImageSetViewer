@@ -48,6 +48,10 @@ html, body {
   z-index: 30;
   padding: 4px;
 }
+/* submenu (File > Import > Import Set / Import Folder), revealed on hover */
+.menu-item.has-sub { position: relative; }
+.menu.submenu { display: none; left: 100%; top: -5px; min-width: 140px; }
+.menu-item.has-sub:hover .menu.submenu, .menu-item.has-sub:focus-within .menu.submenu { display: block; }
 .menu-item {
   display: block;
   width: 100%;
@@ -81,7 +85,7 @@ html, body {
 .main-body { display: flex; flex: 1 1 auto; min-height: 0; }
 
 #file-overview {
-  flex: 0 0 260px;
+  flex: 0 0 var(--overview-w, 320px);
   min-height: 0;
   background: var(--panel);
   border-right: 1px solid var(--border);
@@ -92,6 +96,8 @@ html, body {
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
 }
+#overview-splitter { flex: 0 0 6px; cursor: col-resize; background: transparent; }
+#overview-splitter:hover, #overview-splitter.dragging { background: var(--accent); }
 #file-overview::-webkit-scrollbar { width: 8px; }
 #file-overview::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
 #file-overview::-webkit-scrollbar-track { background: transparent; }
@@ -110,6 +116,13 @@ html, body {
   border-bottom: 1px solid var(--border);
 }
 .overview-head-btns { display: flex; gap: 6px; }
+/* folder rows in the packages list */
+.pkg-folder { display: flex; align-items: center; gap: 8px; padding: 6px 8px; margin-top: 6px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; font-weight: 600; }
+.pkg-folder.drag-over { border-color: var(--accent); }
+.pkg-folder-name { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-toggle { min-width: 26px; }
+.folder-del { color: var(--danger); }
+/* in-folder indentation is set inline (depth-aware) */
 .overview-sub {
   padding: 4px 12px 6px;
   border-bottom: 1px solid var(--border);
@@ -471,6 +484,9 @@ html, body {
   gap: 10px;
 }
 .modal-title { font-weight: 600; }
+.modal-close { position: absolute; top: 8px; right: 10px; background: none; border: none; color: var(--muted); font-size: 15px; cursor: pointer; padding: 2px 6px; }
+.modal-close:hover { color: var(--danger); }
+.modal-box { position: relative; }
 .modal-input {
   background: var(--panel-2);
   border: 1px solid var(--border);
@@ -482,6 +498,9 @@ html, body {
 .modal-input:focus { outline: none; border-color: var(--accent); }
 .modal-error { color: var(--danger); font-size: 13px; }
 .modal-buttons { display: flex; justify-content: flex-end; gap: 8px; }
+.modal-progress { height: 8px; background: var(--border); border-radius: 4px; overflow: hidden; margin: 14px 0 8px; }
+.modal-progress .fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.15s; }
+.modal-progress-text { margin: 0; font-size: 13px; color: var(--muted); min-height: 1.2em; }
 
 /* toast */
 .toast {

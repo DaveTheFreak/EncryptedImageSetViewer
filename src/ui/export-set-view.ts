@@ -7,7 +7,8 @@
  */
 import type { WorkerPool } from './worker-pool.js';
 import type { PackageView } from './state.js';
-import { promptPassword, toast } from './password-dialog.js';
+import { promptPassword, choiceDialog, toast } from './password-dialog.js';
+import { progressOpen, progressSet, progressClose } from './progress-dialog.js';
 import { perfLog } from './perflog.js';
 import { extensionForCodec, formatForCodec } from '../core/formats.js';
 import type { EntryCodec } from '../core/package.js';
@@ -264,14 +265,42 @@ export class ExportSetView {
     this.busy = true;
     this.exportBtn.disabled = true;
     const format = this.formatSel.value === 'png' ? 'png' : 'source';
+    // Progress pop-up with an X in the top right — same cancel flow as the
+    // import / Encrypt-Set export: while the confirm question is open the loop
+    // pauses; "Yes" cancels the whole export, "No" resumes it.
+    const cancelState = { stop: false, asking: false };
+    const pauseWaiters: Array<() => void> = [];
+    const waitWhilePaused = (): Promise<void> =>
+      new Promise((resolve) => {
+        if (!cancelState.asking || cancelState.stop) resolve();
+        else pauseWaiters.push(resolve);
+      });
+    progressOpen(`Exporting ${this.setInfo} as ${format === 'png' ? 'PNG' : 'stored format'}…`, () => {
+      if (cancelState.asking) return;
+      cancelState.asking = true;
+      void (async () => {
+        const choice = await choiceDialog('Cancel export?', 'Are you sure you want to cancel?', ['Yes', 'No'], false);
+        cancelState.asking = false;
+        for (const w of pauseWaiters.splice(0)) w(); // wake the paused loop
+        if (choice !== 0) return; // "No" / Escape / backdrop — back to the progress pop-up, export resumes
+        cancelState.stop = true;
+      })();
+    });
     try {
-      this.statusEl.textContent = `Exporting ${this.setInfo} as ${format === 'png' ? 'PNG' : 'stored format'}…`;
       const total = this.sources.reduce((n, s) => n + s.names.length, 0);
       let done = 0;
+      let cancelled = false;
+      // pace the downloads: browsers throttle rapid automatic downloads and
+      // silently drop them. Direct downloads (stored format, no PNG re-encode)
+      // are cheap, so they get half the delay of PNG conversions.
+      const paceMs = format === 'png' ? 250 : 125;
       // stream one image at a time so huge sets never buffer all exports at once
       for (const src of this.sources) {
         const setBase = src.fileName.replace(/\.jxlp$/i, '').replace(/[\\/:*?"<>|]/g, '_');
         for (let i = 0; i < src.names.length; i++) {
+          if (cancelState.stop) { cancelled = true; break; }
+          await waitWhilePaused(); // freeze while the cancel question is open
+          if (cancelState.stop) { cancelled = true; break; }
           let buffer: ArrayBuffer;
           let fileName: string;
           let mime: string;
@@ -304,17 +333,20 @@ export class ExportSetView {
           a.remove();
           window.setTimeout(() => URL.revokeObjectURL(url), 5000);
           done++;
-          this.statusEl.textContent = `Exported ${done}/${total} files`;
-          // pace the downloads: browsers throttle rapid automatic downloads and
-          // silently drop them — fast stored-format exports (e.g. HEIC) hit this
-          // long before slow PNG re-encodes do
-          if (done < total) await new Promise((r) => setTimeout(r, 250));
+          progressSet(done, total, `Exported ${done}/${total}: ${fileName}`);
+          if (done < total && !cancelState.stop) await new Promise((r) => setTimeout(r, paceMs));
         }
+        if (cancelled) break;
       }
-      this.statusEl.textContent = `Done: ${total} file${total === 1 ? '' : 's'} downloaded (${format === 'png' ? 'lossless PNG' : 'bit-exact stored format'})`;
+      if (cancelled) {
+        this.statusEl.textContent = `Export cancelled — ${done}/${total} file${done === 1 ? '' : 's'} downloaded`;
+      } else {
+        this.statusEl.textContent = `Done: ${total} file${total === 1 ? '' : 's'} downloaded (${format === 'png' ? 'lossless PNG' : 'bit-exact stored format'})`;
+      }
     } catch (err) {
       this.statusEl.textContent = `Export failed: ${(err as Error).message}`;
     } finally {
+      progressClose();
       this.busy = false;
       this.exportBtn.disabled = false;
     }

@@ -4,7 +4,7 @@
  */
 import type { WorkerPool } from './worker-pool.js';
 import type { ImageResult } from './worker-client.js';
-import type { PackageView, ViewerSelection } from './state.js';
+import type { PackageView, ViewerSelection, FolderView } from './state.js';
 import { createRenderer, createCanvas2DRenderer, getEffectSettings, updateEffectSettings, setEffectSettings, revertEffectSettings, DEFAULT_EFFECT_SETTINGS, getLastGpuInitError, type Renderer, type RenderEffects, type EffectSettings } from './renderer.js';
 import { probeNativeJxlDecode } from '../core/jxl.js';
 import { isWebGpuEnabled } from './app-settings.js';
@@ -14,8 +14,17 @@ import { perfLog } from './perflog.js';
 export interface MainViewDeps {
   worker: WorkerPool;
   packages: PackageView[];
+  /** Folders in the packages list (live array, mutated by main.ts). */
+  folders: FolderView[];
+  /** packageId -> folderId, or null when the set is not in a folder. */
+  folderOfPkg: (pkgId: string) => string | null;
+  onCreateFolder: () => void;
+  onDeleteFolder: (folder: FolderView) => void;
+  onToggleFolder: (folder: FolderView) => void;
+  onAssignFolder: (pkgId: string, folderId: string | null) => void;
   isActive: () => boolean;
   onOpenFiles: () => void;
+  onImportFolder: () => void;
   onEncrypt: () => void;
   onExport: () => void;
   onSettings: () => void;
@@ -107,7 +116,12 @@ export class MainView {
         <div class="menu-wrap">
           <button id="files-btn" class="btn">File &#9662;</button>
           <div id="files-menu" class="menu hidden">
-            <button class="menu-item" data-act="import">Import</button>
+            <div class="menu-item has-sub">Import &#9656;
+              <div class="menu submenu">
+                <button class="menu-item" data-act="import-set">Import Set</button>
+                <button class="menu-item" data-act="import-folder">Import Folder</button>
+              </div>
+            </div>
             <button class="menu-item" data-act="encrypt">Encrypt Set</button>
             <button class="menu-item" data-act="export">Export Set</button>
             <button class="menu-item" data-act="settings">Settings</button>
@@ -126,6 +140,7 @@ export class MainView {
                 <option value="date">Date</option>
               </select>
               <button id="pkg-sort-dir" class="btn small" title="Sort order (ascending/descending)">&#9650;</button>
+              <button id="new-folder-btn" class="btn small" title="Create a folder — or drag & drop a folder with .jxlp sets into the window">+ Folder</button>
               <button id="overview-toggle" class="btn small" title="Collapse">&#9776;</button>
             </span>
           </div>
@@ -143,6 +158,7 @@ export class MainView {
             <button class="menu-item" data-ctx="remove">Remove</button>
           </div>
         </aside>
+        <div id="overview-splitter" title="Drag to resize the Packages/Sets panel"></div>
         <section id="viewer">
           <canvas id="view-canvas"></canvas>
           <div id="viewer-hud">
@@ -290,7 +306,8 @@ export class MainView {
       item.addEventListener('click', () => {
         this.menuEl.classList.add('hidden');
         const act = (item as HTMLButtonElement).dataset.act;
-        if (act === 'import') this.deps.onOpenFiles();
+        if (act === 'import-set') this.deps.onOpenFiles();
+        else if (act === 'import-folder') this.deps.onImportFolder();
         else if (act === 'encrypt') this.deps.onEncrypt();
         else if (act === 'export') this.deps.onExport();
         else if (act === 'settings') this.deps.onSettings();
@@ -299,6 +316,38 @@ export class MainView {
     (this.root.querySelector('#overview-toggle') as HTMLButtonElement).addEventListener('click', () => {
       this.overviewEl.classList.toggle('collapsed');
     });
+    (this.root.querySelector('#new-folder-btn') as HTMLButtonElement).addEventListener('click', () => this.deps.onCreateFolder());
+    // draggable splitter between the Packages/Sets panel and the viewer; width
+    // persisted so the "+ Folder" button stays visible without scrolling
+    {
+      const splitter = this.root.querySelector('#overview-splitter') as HTMLDivElement;
+      const bodyEl = this.root.querySelector('.main-body') as HTMLElement;
+      const isMobile = (): boolean => window.matchMedia('(max-width: 720px)').matches;
+      const applyW = (px: number): void => {
+        if (isMobile()) return;
+        const w = Math.min(640, Math.max(200, Math.round(px)));
+        this.overviewEl.style.flexBasis = `${w}px`;
+        try { localStorage.setItem('jxlp-overview-w', String(w)); } catch { /* ignore */ }
+      };
+      try {
+        const savedW = Number(localStorage.getItem('jxlp-overview-w'));
+        if (!isMobile() && savedW >= 200 && savedW <= 640) this.overviewEl.style.flexBasis = `${savedW}px`;
+      } catch { /* ignore */ }
+      splitter.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        splitter.classList.add('dragging');
+        splitter.setPointerCapture(e.pointerId);
+        const left = bodyEl.getBoundingClientRect().left;
+        const onMove = (ev: PointerEvent): void => applyW(ev.clientX - left);
+        const onUp = (): void => {
+          splitter.classList.remove('dragging');
+          splitter.removeEventListener('pointermove', onMove);
+          splitter.removeEventListener('pointerup', onUp);
+        };
+        splitter.addEventListener('pointermove', onMove);
+        splitter.addEventListener('pointerup', onUp);
+      });
+    }
     const sortEl = this.root.querySelector('#pkg-sort') as HTMLSelectElement;
     try {
       const saved = localStorage.getItem('jxlp-sort');
@@ -1497,25 +1546,68 @@ export class MainView {
 
   /** Live list items keyed by package id — reused across renders, never rebuilt wholesale. */
   private listItems = new Map<string, HTMLLIElement>();
+  /** Live folder header items keyed by folder id. */
+  private folderItems = new Map<string, HTMLLIElement>();
 
   renderPackageList(): void {
     const order = this.sortedPackages();
     const seen = new Set<string>();
-    for (const pkg of order) {
+    const seenFolders = new Set<string>();
+    const appendPkg = (pkg: PackageView, folderDepth: number): void => {
       seen.add(pkg.id);
       let li = this.listItems.get(pkg.id);
       if (!li) {
         li = this.buildPackageItem(pkg);
         this.listItems.set(pkg.id, li);
       }
+      li.classList.toggle('in-folder', folderDepth >= 0);
+      li.style.marginLeft = folderDepth >= 0 ? `${(folderDepth + 1) * 16}px` : '';
       this.updatePackageItem(li, pkg);
       this.listEl.append(li); // moves the existing node into place (cheap no-op when already there)
+    };
+    // sets without a folder first, in the current sort order
+    for (const pkg of order) {
+      if (!this.deps.folderOfPkg(pkg.id)) appendPkg(pkg, -1);
     }
+    // then the folder tree (roots first, children nested + indented, each
+    // sorted by name), with each folder's sets underneath (current sort order)
+    const byParent = new Map<string | null, FolderView[]>();
+    for (const f of this.deps.folders) {
+      const key = f.parentId ?? null;
+      if (!byParent.has(key)) byParent.set(key, []);
+      byParent.get(key)!.push(f);
+    }
+    for (const list of byParent.values()) list.sort((a, b) => a.name.localeCompare(b.name));
+    const renderFolder = (folder: FolderView, depth: number): void => {
+      seenFolders.add(folder.id);
+      let head = this.folderItems.get(folder.id);
+      if (!head) {
+        head = this.buildFolderItem(folder);
+        this.folderItems.set(folder.id, head);
+      }
+      head.style.marginLeft = `${depth * 16}px`;
+      this.updateFolderItem(head, folder);
+      this.listEl.append(head);
+      if (!folder.collapsed) {
+        for (const pkg of order) {
+          if (this.deps.folderOfPkg(pkg.id) === folder.id) appendPkg(pkg, depth);
+        }
+        for (const child of byParent.get(folder.id) ?? []) renderFolder(child, depth + 1);
+      }
+    };
+    for (const root of byParent.get(null) ?? []) renderFolder(root, 0);
     // drop list items of packages that no longer exist
     for (const [id, li] of [...this.listItems]) {
       if (!seen.has(id)) {
         li.remove();
         this.listItems.delete(id);
+      }
+    }
+    // drop folder headers that no longer exist
+    for (const [id, li] of [...this.folderItems]) {
+      if (!seenFolders.has(id)) {
+        li.remove();
+        this.folderItems.delete(id);
       }
     }
     // drop selections of packages that no longer exist
@@ -1525,11 +1617,72 @@ export class MainView {
     this.updateSetNavButtons();
   }
 
+  /** Folder header row: collapse toggle, name, set count, delete button; accepts set drops to assign. */
+  private buildFolderItem(folder: FolderView): HTMLLIElement {
+    const li = document.createElement('li');
+    li.className = 'pkg-folder';
+    li.dataset.folderId = folder.id;
+
+    const toggle = document.createElement('button');
+    toggle.className = 'btn small folder-toggle';
+    toggle.title = 'Expand/collapse';
+    toggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const f = this.deps.folders.find((x) => x.id === li.dataset.folderId);
+      if (f) this.deps.onToggleFolder(f);
+    });
+
+    const name = document.createElement('span');
+    name.className = 'pkg-folder-name';
+
+    const count = document.createElement('span');
+    count.className = 'pkg-meta';
+
+    const del = document.createElement('button');
+    del.className = 'btn small folder-del';
+    del.textContent = '✕';
+    del.title = 'Delete folder (also removes its sets from the app)';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const f = this.deps.folders.find((x) => x.id === li.dataset.folderId);
+      if (f) this.deps.onDeleteFolder(f);
+    });
+
+    li.append(toggle, name, count, del);
+
+    // drag a set onto the folder header to assign it
+    li.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      li.classList.add('drag-over');
+    });
+    li.addEventListener('dragleave', () => li.classList.remove('drag-over'));
+    li.addEventListener('drop', (e) => {
+      e.preventDefault();
+      li.classList.remove('drag-over');
+      const pkgId = e.dataTransfer?.getData('text/plain');
+      if (pkgId && li.dataset.folderId) this.deps.onAssignFolder(pkgId, li.dataset.folderId);
+    });
+    return li;
+  }
+
+  private updateFolderItem(li: HTMLLIElement, folder: FolderView): void {
+    const members = this.deps.packages.filter((p) => this.deps.folderOfPkg(p.id) === folder.id).length;
+    (li.querySelector('.folder-toggle') as HTMLButtonElement).textContent = folder.collapsed ? '▸' : '▾';
+    (li.querySelector('.pkg-folder-name') as HTMLSpanElement).textContent = folder.name;
+    (li.querySelector('.pkg-meta') as HTMLSpanElement).textContent = `${members} set${members === 1 ? '' : 's'}`;
+  }
+
   /** Build the (stable) DOM skeleton of one package list item; click handling looks the package up by id at event time. */
   private buildPackageItem(pkg: PackageView): HTMLLIElement {
     const li = document.createElement('li');
     li.className = 'pkg-item';
     li.dataset.id = pkg.id;
+    // draggable so a set can be dropped onto a folder header to assign it
+    li.draggable = true;
+    li.addEventListener('dragstart', (e) => {
+      e.dataTransfer!.setData('text/plain', li.dataset.id ?? '');
+      e.dataTransfer!.effectAllowed = 'move';
+    });
 
     // thumbnail area: decoded 720p thumb for open sets, placeholder otherwise
     const thumbBox = document.createElement('div');

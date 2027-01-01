@@ -13,15 +13,17 @@ import { MainView } from './main-view.js';
 import { EncryptView } from './encrypt-view.js';
 import { ExportSetView } from './export-set-view.js';
 import { SettingsView } from './settings-view.js';
-import { promptPassword, toast } from './password-dialog.js';
+import { promptPassword, promptText, confirmDialog, choiceDialog, toast } from './password-dialog.js';
 import { perfLog, getPerfLog, getPerfLogText, isDevMode } from './perflog.js';
 import { isBrowserDecodeEnabled, is64BitEncoderEnabled, getMaxDecodeRes, maxDecodeResPixels, setFeatureAvailability } from './app-settings.js';
 import { setNativeJxlEnabled, probeNativeJxlDecode, probeEncoder64, setEncoder64Allowed, wasmMemory64Supported } from '../core/jxl.js';
 import { detectWebGpuAvailable } from './renderer.js';
 import { Password } from '../core/kdf.js';
 import { SessionStore } from '../core/session.js';
-import { savePackageBlob, putMeta, getAllPackages, deletePackage } from '../core/session-store.js';
-import type { PackageView } from './state.js';
+import { savePackageBlob, putMeta, getAllPackages, deletePackage, getAllFolders, putFolder, deleteFolder as deleteFolderRecord } from '../core/session-store.js';
+import type { PackageView, FolderView } from './state.js';
+import { collectPackageFilesFromFolder, collectPackageFilesFromDirHandle, packageFilesFromDirectoryInput, buildFolderTree, type EntryLike, type DirHandleLike, type CollectedFile } from './folder-import.js';
+import { progressOpen, progressSet, progressClose } from './progress-dialog.js';
 
 const app = document.getElementById('app');
 if (!app) throw new Error('missing #app root');
@@ -183,6 +185,10 @@ const fingerprints = new Map<string, string>();
 const packageFingerprints = new Map<string, string>();
 /** packageId -> password bytes that opened it (memory only, for Edit Set password reuse). */
 const openPasswords = new Map<string, Uint8Array>();
+/** Folders in the packages list + packageId -> folderId membership (persisted in the savegame). */
+const folders: FolderView[] = [];
+let folderSeq = 0;
+const folderOfPkg = new Map<string, string>();
 
 /** "Current image as Thumbnail" savegame: fingerprint -> base64(nonce‖cipher), cipher encrypted with the set's own key. */
 const curThumbByFp = new Map<string, string>();
@@ -303,6 +309,7 @@ function persistMeta(pkg: PackageView): void {
       size: sizesByPkg.get(pkg.id),
       createdAt: pkg.createdAt,
       curThumb: curThumbByFp.get(fp),
+      folderId: folderOfPkg.get(pkg.id) ?? null,
     });
   }, 250));
 }
@@ -362,10 +369,40 @@ function showView(name: 'main' | 'encrypt' | 'export' | 'settings'): void {
   if (name === 'settings') settingsView.refresh();
 }
 
-/** Import .jxlp packages and loose .jxl files, then resolve passwords. fileHandles maps file name -> FileSystemFileHandle when the browser provided one. */
-async function importFiles(files: File[], fileHandles?: Map<string, unknown>): Promise<void> {
+/** Import .jxlp packages and loose .jxl files, then resolve passwords. fileHandles maps file name -> FileSystemFileHandle when the browser provided one. Returns true when the import was cancelled via the pop-up's X ("Yes"). */
+async function importFiles(files: File[], fileHandles?: Map<string, unknown>, folderId?: string, folderIdForFile?: (file: File) => string | undefined): Promise<boolean> {
   const fresh: PackageView[] = [];
+  let done = 0;
+  // cancel via the pop-up's X: "Yes" aborts everything (even already-loaded
+  // sets are discarded), "No" goes back to the progress pop-up and the import
+  // continues. While the question is open the loop pauses (`asking` + waiters);
+  // `asking` also prevents stacking a second confirm pop-up on re-click.
+  const cancelState = { stop: false, asking: false };
+  const pauseWaiters: Array<() => void> = [];
+  const waitWhilePaused = (): Promise<void> =>
+    new Promise((resolve) => {
+      if (!cancelState.asking || cancelState.stop) resolve();
+      else pauseWaiters.push(resolve);
+    });
+  progressOpen(folderId ? 'Importing folder…' : 'Importing sets…', () => {
+    if (cancelState.asking) return;
+    cancelState.asking = true;
+    void (async () => {
+      const choice = await choiceDialog('Cancel import?', 'Are you sure you want to cancel?', ['Yes', 'No'], false);
+      cancelState.asking = false;
+      for (const w of pauseWaiters.splice(0)) w(); // wake the paused loop
+      if (choice !== 0) return; // "No" / Escape / backdrop — back to the progress pop-up, import continues
+      cancelState.stop = true;
+      progressSet(done, files.length, 'Cancelling…');
+    })();
+  });
+  try {
   for (const file of files) {
+    if (cancelState.stop) break;
+    await waitWhilePaused(); // freeze while the cancel question is open
+    if (cancelState.stop) break;
+    progressSet(done, files.length, `${done}/${files.length}: ${file.name}`);
+    done++;
     const lower = file.name.toLowerCase();
     if (!lower.endsWith('.jxlp') && !lower.endsWith('.jxl')) {
       toast(`Skipped "${file.name}" (not a .jxlp or .jxl file)`);
@@ -387,13 +424,15 @@ async function importFiles(files: File[], fileHandles?: Map<string, unknown>): P
         const pkg: PackageView = { id, fileName: file.name, status: 'locked', count: res.count, names: [], size: file.size, addedAt: Date.now(), createdAt: file.lastModified };
         packages.push(pkg);
         fresh.push(pkg);
+        const fid = folderIdForFile?.(file) ?? folderId;
+        if (fid) folderOfPkg.set(id, fid);
         const handle = fileHandles?.get(file.name);
         if (handle) handles.set(id, handle);
         // session savegame: encrypted bytes only — password is still required later
         if (await savePackageBlob(fp, raw, handle)) {
           const savedThumb = Math.min(readThumbMap()[fp] ?? 0, Math.max(0, res.count - 1));
           if (savedThumb > 0) thumbIndexByPkg.set(id, savedThumb);
-          await putMeta({ fingerprint: fp, fileName: file.name, count: res.count, lastIndex: 0, selected: false, savedAt: Date.now(), size: file.size, thumbIndex: savedThumb, createdAt: file.lastModified, curThumb: curThumbByFp.get(fp) });
+          await putMeta({ fingerprint: fp, fileName: file.name, count: res.count, lastIndex: 0, selected: false, savedAt: Date.now(), size: file.size, thumbIndex: savedThumb, createdAt: file.lastModified, curThumb: curThumbByFp.get(fp), folderId: fid ?? null });
         } else {
           toast(`Could not save "${file.name}" to this browser's session — keep the .jxlp file, the set will not be restored on next start`, 6000);
         }
@@ -410,8 +449,17 @@ async function importFiles(files: File[], fileHandles?: Map<string, unknown>): P
       // loose JXL: wrap into an in-memory read-only single-image package
       await worker.wrapLoose(id, raw);
       packages.push({ id, fileName: file.name, status: 'open', count: 1, names: [file.name], readOnly: true, size: raw.byteLength, addedAt: Date.now(), createdAt: file.lastModified });
+      const fid = folderIdForFile?.(file) ?? folderId;
+      if (fid) folderOfPkg.set(id, fid);
       fresh.push(packages[packages.length - 1]);
     }
+  }
+  } finally {
+    progressClose();
+  }
+  // "Yes" — discard even the sets that were already loaded in this import
+  if (cancelState.stop) {
+    for (const pkg of fresh) await removePackage(pkg);
   }
   mainView.renderPackageList();
   await resolvePasswords();
@@ -419,9 +467,10 @@ async function importFiles(files: File[], fileHandles?: Map<string, unknown>): P
   // auto-select the first newly opened package (selectOnly also records the
   // selection so the savegame restores this set as the selected one)
   const firstOpen = fresh.find((p) => p.status === 'open');
-  if (firstOpen) {
+  if (firstOpen && !cancelState.stop) {
     mainView.selectOnly(firstOpen);
   }
+  return cancelState.stop;
 }
 
 /**
@@ -433,16 +482,14 @@ async function importFiles(files: File[], fileHandles?: Map<string, unknown>): P
 async function resolvePasswords(): Promise<void> {
   const tryAll = async (pw: Password): Promise<void> => {
     // unlock the set that should be displayed FIRST, so its Argon2id does not
-    // queue behind every other set's (the store worker is a single thread and
-    // the display decode also needs it) — then yield between packages so the
-    // worker can interleave other requests
+    // queue behind every other set's. Remaining sets unlock with limited
+    // concurrency (4) — sequential awaits made big folders sit "locked" for a
+    // long time; the worker interleaves the async KDF calls anyway
     const ordered = [...packages].sort((a, b) => (b.id === pendingSelectedId ? 1 : 0) - (a.id === pendingSelectedId ? 1 : 0));
     let unlockIdx = 0;
-    for (const pkg of ordered) {
-      if (pkg.status !== 'locked') continue;
+    const runOne = async (pkg: PackageView): Promise<void> => {
       try {
         const res = await worker.tryPassword(pkg.id, pw.bytes);
-        await new Promise((r) => setTimeout(r, 0));
         pkg.status = 'open';
         pkg.count = res.entries.length;
         pkg.names = res.entries.map((e) => e.name);
@@ -470,7 +517,18 @@ async function resolvePasswords(): Promise<void> {
           mainView.flashWrongPassword(pkg);
         }
       }
-    }
+    };
+    // limited-concurrency pool: pendingSelectedId first, then up to 4 in flight
+    const todo = ordered.filter((p) => p.status === 'locked');
+    const CONC = 4;
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(CONC, todo.length) }, async () => {
+      while (cursor < todo.length) {
+        const pkg = todo[cursor++];
+        await runOne(pkg);
+      }
+    });
+    await Promise.all(workers);
   };
 
   for (const pw of session.getPasswords()) {
@@ -578,10 +636,125 @@ async function removePackage(pkg: PackageView): Promise<void> {
   openPasswords.delete(pkg.id);
   handles.delete(pkg.id);
   sizesByPkg.delete(pkg.id);
+  folderOfPkg.delete(pkg.id);
   await worker.removePackage(pkg.id); // zeroizes the key, drops package bytes
   mainView.removePackageData(pkg.id); // purges viewer cache + remembered position
   mainView.renderPackageList();
   toast(`Removed "${pkg.fileName}"`);
+}
+
+/** Create a folder in the packages list (persisted in the savegame). */
+async function createFolder(): Promise<void> {
+  const name = await promptText('Folder name', 'New folder');
+  if (name === null) return;
+  const id = `fld-${++folderSeq}`;
+  const folder: FolderView = { id, name: name.trim() || 'New folder', collapsed: false };
+  folders.push(folder);
+  await putFolder({ id, name: folder.name, collapsed: false });
+  mainView.renderPackageList();
+}
+
+/** Delete a folder AND its subfolders AND every set inside them (sets removed like via their own Remove). */
+async function deleteFolder(folder: FolderView): Promise<void> {
+  // collect the folder and all descendant folders
+  const subtree = new Set<string>([folder.id]);
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const f of folders) {
+      if (f.parentId && subtree.has(f.parentId) && !subtree.has(f.id)) {
+        subtree.add(f.id);
+        changed = true;
+      }
+    }
+  }
+  const members = packages.filter((p) => { const f = folderOfPkg.get(p.id); return f && subtree.has(f); });
+  const subCount = subtree.size - 1;
+  const msg = members.length > 0 || subCount > 0
+    ? `Delete folder${subCount > 0 ? ' and its subfolders' : ''} and ${members.length} set${members.length === 1 ? '' : 's'}? The sets are removed from the app (savegame records too) — keep the .jxlp files if you want them back.`
+    : 'Delete this empty folder?';
+  if (!(await confirmDialog(msg, 'Delete'))) return;
+  for (const pkg of members) await removePackage(pkg);
+  for (const id of subtree) {
+    const i = folders.findIndex((f) => f.id === id);
+    if (i >= 0) folders.splice(i, 1);
+    await deleteFolderRecord(id);
+  }
+  mainView.renderPackageList();
+  toast('Deleted folder');
+}
+
+/** Assign (or unassign, folderId = null) a set to a folder; persisted with the set's meta. */
+function assignFolder(pkgId: string, folderId: string | null): void {
+  if (folderId) folderOfPkg.set(pkgId, folderId);
+  else folderOfPkg.delete(pkgId);
+  const pkg = packages.find((p) => p.id === pkgId);
+  if (pkg) persistMeta(pkg);
+  mainView.renderPackageList();
+}
+
+/** Toggle a folder's collapsed state (persisted). */
+async function toggleFolder(folder: FolderView): Promise<void> {
+  folder.collapsed = !folder.collapsed;
+  await putFolder({ id: folder.id, name: folder.name, collapsed: folder.collapsed });
+  mainView.renderPackageList();
+}
+
+/** Create the folder tree mirroring the dropped/picked directory and import all its .jxlp files (shared by drop + picker). */
+async function importFolderAsFolder(rootName: string, files: CollectedFile[]): Promise<void> {
+  const { folders: tree, folderIdOfFile } = buildFolderTree(rootName, files, () => `fld-${++folderSeq}`);
+  for (const f of tree) {
+    const folder: FolderView = { id: f.id, name: f.name, collapsed: false, parentId: f.parentId };
+    folders.push(folder);
+    await putFolder({ id: f.id, name: f.name, collapsed: false, parentId: f.parentId });
+  }
+  const cancelled = await importFiles(files.map((c) => c.file), undefined, undefined, (file) => folderIdOfFile.get(file));
+  if (cancelled) {
+    // "Yes" discarded all imported sets — remove the folder tree this import
+    // created (subfolders included), otherwise empty folders would remain
+    for (const f of tree) {
+      const i = folders.findIndex((x) => x.id === f.id);
+      if (i >= 0) folders.splice(i, 1);
+      await deleteFolderRecord(f.id);
+    }
+    mainView.renderPackageList();
+    toast('Import cancelled — all loaded sets and folders were discarded');
+    return;
+  }
+  mainView.renderPackageList();
+  toast(`Folder "${rootName}": added ${files.length} set${files.length === 1 ? '' : 's'}${tree.length > 1 ? ` in ${tree.length} (sub)folders` : ''}`);
+}
+
+/** File > Import Folder: directory picker (File System Access API) with a webkitdirectory input fallback. */
+async function openFolderPicker(): Promise<void> {
+  const w = window as unknown as { showDirectoryPicker?: () => Promise<DirHandleLike> };
+  if (w.showDirectoryPicker && !navigator.webdriver) {
+    let handle: DirHandleLike;
+    try {
+      handle = await w.showDirectoryPicker();
+    } catch {
+      return; // cancelled
+    }
+    const { rootName, files } = await collectPackageFilesFromDirHandle(handle);
+    if (files.length === 0) {
+      toast(`No image sets (.jxlp) found in "${rootName}"`);
+      return;
+    }
+    await importFolderAsFolder(rootName, files);
+    return;
+  }
+  // fallback: hidden <input type=file webkitdirectory>
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.setAttribute('webkitdirectory', '');
+  input.style.display = 'none';
+  input.addEventListener('change', () => {
+    const all = Array.from(input.files ?? []);
+    const { rootName, files } = packageFilesFromDirectoryInput(all);
+    if (files.length > 0) void importFolderAsFolder(rootName, files);
+    input.remove();
+  });
+  document.body.append(input);
+  input.click();
 }
 
 /** packageId -> index of the entry the stored thumbnail was made from. */
@@ -732,16 +905,35 @@ function setupDrop(): void {
   window.addEventListener('drop', (e) => {
     e.preventDefault();
     if (activeView !== 'main') return;
-    const files = e.dataTransfer?.files;
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    // dropped FOLDERS: walk them recursively, import every .jxlp inside as a new
+    // folder; a folder without any set is ignored entirely
+    const dirEntries: EntryLike[] = [];
+    for (const item of Array.from(dt.items ?? [])) {
+      const entry = (item as unknown as { webkitGetAsEntry?: () => EntryLike | null }).webkitGetAsEntry?.();
+      if (entry?.isDirectory) dirEntries.push(entry);
+    }
+    for (const entry of dirEntries) {
+      void (async () => {
+        const { rootName, files } = await collectPackageFilesFromFolder(entry);
+        if (files.length > 0) await importFolderAsFolder(rootName, files);
+      })();
+    }
+    const files = dt.files;
     if (files && files.length > 0) {
+      // when folders were dropped, dt.files also contains the directory entries
+      // themselves — only import real package files
+      const pkgs = Array.from(files).filter((f) => dirEntries.length === 0 || /\.jxlp$|\.jxl$/i.test(f.name));
+      if (pkgs.length === 0) return;
       // keep file handles when the browser provides them (drag&drop exposes them)
       const handlesByName = new Map<string, unknown>();
-      for (const item of Array.from(e.dataTransfer?.items ?? [])) {
+      for (const item of Array.from(dt.items ?? [])) {
         const h = (item as unknown as { getAsFileSystemHandle?: () => unknown }).getAsFileSystemHandle?.();
         const f = item.getAsFile();
         if (h && f) handlesByName.set(f.name, h);
       }
-      void importFiles(Array.from(files), handlesByName.size > 0 ? handlesByName : undefined);
+      void importFiles(pkgs, handlesByName.size > 0 ? handlesByName : undefined);
     }
   });
 }
@@ -773,8 +965,15 @@ async function openFilesWithHandles(): Promise<void> {
 mainView = new MainView({
   worker,
   packages,
+  folders,
+  folderOfPkg: (pkgId) => folderOfPkg.get(pkgId) ?? null,
+  onCreateFolder: () => void createFolder(),
+  onDeleteFolder: (f) => void deleteFolder(f),
+  onToggleFolder: (f) => void toggleFolder(f),
+  onAssignFolder: (pkgId, folderId) => assignFolder(pkgId, folderId),
   isActive: () => activeView === 'main',
   onOpenFiles: () => void openFilesWithHandles(),
+  onImportFolder: () => void openFolderPicker(),
   onEncrypt: () => {
     encryptView.reset(); // never carry a previous selection into a new export
     showView('encrypt');
@@ -852,12 +1051,17 @@ settingsView = new SettingsView({
 async function restoreSession(): Promise<void> {
   const saved = (await getAllPackages()).sort((a, b) => a.meta.savedAt - b.meta.savedAt);
   perfLog('session-restore', { saved: saved.length, bytes: saved.reduce((s, r) => s + (r.blob?.byteLength ?? 0), 0) });
+  for (const f of await getAllFolders()) {
+    folders.push({ id: f.id, name: f.name, collapsed: f.collapsed, parentId: f.parentId ?? null });
+    folderSeq = Math.max(folderSeq, Number(f.id.replace('fld-', '')) || 0);
+  }
   for (const { fingerprint: fp, meta, blob, handle } of saved) {
     if (fingerprints.has(fp)) continue;
     const id = `pkg-${++packageSeq}`;
     fingerprints.set(fp, id);
     packageFingerprints.set(id, fp);
     if (handle) handles.set(id, handle);
+    if (meta.folderId && folders.some((f) => f.id === meta.folderId)) folderOfPkg.set(id, meta.folderId);
     if (typeof meta.size === 'number') sizesByPkg.set(id, meta.size);
     if (meta.curThumb && dynamicThumbsEnabled()) curThumbByFp.set(fp, meta.curThumb);
     try {

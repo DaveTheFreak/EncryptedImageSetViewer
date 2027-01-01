@@ -23,6 +23,10 @@ function makeView(pkgs: PackageView[]) {
   const deps = {
     worker: {} as never,
     packages: pkgs,
+    folders: [] as never[],
+    folderOfPkg: () => null,
+    onCreateFolder: () => {}, onDeleteFolder: () => {}, onToggleFolder: () => {}, onAssignFolder: () => {},
+    onImportFolder: () => {},
     isActive: () => true,
     onOpenFiles: () => {}, onEncrypt: () => {}, onExport: () => {}, onSettings: () => {},
     onEditSet: () => {}, onSelectPackage: () => {}, onUnlockPackage: () => {},

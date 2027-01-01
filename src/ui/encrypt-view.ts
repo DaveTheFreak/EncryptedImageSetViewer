@@ -5,7 +5,8 @@
  * trigger a Blob download.
  */
 import type { WorkerPool } from './worker-pool.js';
-import { promptPasswordTwice, promptText, toast } from './password-dialog.js';
+import { promptPasswordTwice, promptText, choiceDialog, toast } from './password-dialog.js';
+import { progressOpen, progressSet, progressClose } from './progress-dialog.js';
 import { MAX_ENCODE_PIXELS, has64BitEncoder, encodeScaleForPixels } from '../core/jxl.js';
 import { imageDimensionsFromBytes } from '../core/imagedims.js';
 import { codecFromFileName, type EntryCodec } from '../core/package.js';
@@ -103,7 +104,6 @@ export class EncryptView {
   private dropZone: HTMLDivElement;
   private fileInput: HTMLInputElement;
   private exportBtn: HTMLButtonElement;
-  private cancelBtn: HTMLButtonElement;
   private changePwBox: HTMLInputElement;
   private editPwRow: HTMLDivElement;
   private modeSel: HTMLSelectElement;
@@ -198,7 +198,6 @@ export class EncryptView {
         </div>
         <div class="export-row">
           <button id="export-btn" class="btn primary">Export .jxlp</button>
-          <button id="cancel-export-btn" class="btn hidden">Cancel</button>
           <div id="export-status"></div>
         </div>
       </div>`;
@@ -207,7 +206,6 @@ export class EncryptView {
     this.dropZone = this.root.querySelector('#drop-zone') as HTMLDivElement;
     this.fileInput = this.root.querySelector('#encrypt-file-input') as HTMLInputElement;
     this.exportBtn = this.root.querySelector('#export-btn') as HTMLButtonElement;
-    this.cancelBtn = this.root.querySelector('#cancel-export-btn') as HTMLButtonElement;
     this.changePwBox = this.root.querySelector('#change-pw') as HTMLInputElement;
     this.editPwRow = this.root.querySelector('#edit-pw-row') as HTMLDivElement;
     this.modeSel = this.root.querySelector('#enc-mode') as HTMLSelectElement;
@@ -227,9 +225,6 @@ export class EncryptView {
     this.errEl = this.root.querySelector('#est-err') as HTMLDivElement;
     this.statusEl = this.root.querySelector('#export-status') as HTMLDivElement;
 
-    this.cancelBtn.addEventListener('click', () => {
-      this.cancelRequested = true;
-    });
     // Lossless checked -> quality row hidden; unchecked -> slider sets the lossy quality
     this.losslessBox.addEventListener('change', () => {
       // lossless -> effort slider; lossy -> quality slider PLUS effort slider
@@ -327,7 +322,6 @@ export class EncryptView {
     this.cancelRequested = false;
     this.changePwBox.checked = false;
     this.editPwRow.classList.add('hidden');
-    this.cancelBtn.classList.add('hidden');
     this.modeSel.value = 'store';
     this.jxlOptions.classList.add('hidden');
     this.reencodeRow.classList.add('hidden');
@@ -543,7 +537,7 @@ export class EncryptView {
     const quality = options.quality;
     // the slider effort is used and shown as-is — no auto-picking (the only
     // automatic adjustment left is the 64/32-bit pixel-budget downscale)
-    this.statusEl.textContent = `Encoding ${step}/${this.images.length}: ${im.fileName} (effort ${options.effort}${lossless ? ', lossless' : `, quality ${quality}`})`;
+    progressSet(step, this.images.length, `Encoding ${step}/${this.images.length}: ${im.fileName} (effort ${options.effort}${lossless ? ', lossless' : `, quality ${quality}`})`);
     const { buffer, downscaledTo, lossy } = await this.deps.worker.encodeSource(im.fileName, srcRaw, options);
     if (downscaledTo) {
       toast(`${im.fileName} downscaled to ${downscaledTo.width}x${downscaledTo.height} (large image${lossless ? ', still lossless' : ''})`);
@@ -709,7 +703,28 @@ export class EncryptView {
     this.busy = true;
     this.cancelRequested = false;
     this.exportBtn.disabled = true;
-    this.cancelBtn.classList.remove('hidden');
+    // Progress pop-up with an X in the top right — same cancel flow as the
+    // import pop-up: while the confirm question is open the export loop pauses;
+    // "Yes" cancels the whole export, "No" resumes it.
+    const askingState = { asking: false };
+    const pauseWaiters: Array<() => void> = [];
+    const waitWhilePaused = (): Promise<void> =>
+      new Promise((resolve) => {
+        if (!askingState.asking || this.cancelRequested) resolve();
+        else pauseWaiters.push(resolve);
+      });
+    progressOpen(`Exporting ${safeFileName}.jxlp…`, () => {
+      if (askingState.asking) return;
+      askingState.asking = true;
+      void (async () => {
+        const choice = await choiceDialog('Cancel export?', 'Are you sure you want to cancel?', ['Yes', 'No'], false);
+        askingState.asking = false;
+        for (const w of pauseWaiters.splice(0)) w(); // wake the paused loop
+        if (choice !== 0) return; // "No" / Escape / backdrop — back to the progress pop-up, export resumes
+        this.cancelRequested = true;
+        progressSet(this.images.length, this.images.length, 'Cancelling…');
+      })();
+    });
     try {
       const mode: EstimateMode = this.modeSel.value === 'jxl' ? 'jxl' : 'store';
       // Edit Set: unless "re-encode all" is on (or forced), existing entries
@@ -723,7 +738,13 @@ export class EncryptView {
         effort: Number(this.effortSlider.value), // slider sets the MAX; the worker caps it per image (size + time budget)
       };
       const encoded: { name: string; fileName: string; codec: EntryCodec; data: Uint8Array }[] = [];
-      for (let i = 0; i < this.images.length; i++) {
+      const total = this.images.length;
+      for (let i = 0; i < total; i++) {
+        if (this.cancelRequested) {
+          this.statusEl.textContent = 'Export cancelled';
+          return;
+        }
+        await waitWhilePaused(); // freeze while the cancel question is open
         if (this.cancelRequested) {
           this.statusEl.textContent = 'Export cancelled';
           return;
@@ -736,7 +757,7 @@ export class EncryptView {
         if (im.entry) {
           if (mode === 'store') {
             // "Save in place": reuse the stored bytes bit-exact (no re-encode, codec preserved)
-            this.statusEl.textContent = `Reusing ${i + 1}/${this.images.length}: ${im.fileName}`;
+            progressSet(i + 1, total, `Reusing ${i + 1}/${total}: ${im.fileName}`);
             const { buffer, codec } = await this.deps.worker.decryptEntryStored(im.entry.packageId, im.entry.index);
             encoded.push({ name: base, fileName: im.fileName, codec, data: new Uint8Array(buffer) });
             continue;
@@ -744,18 +765,18 @@ export class EncryptView {
           // "Convert to JPEG XL" in Edit Set: an entry that is ALREADY JXL is
           // reused bit-exact unless "re-encode all" is on — no decode, no re-encode
           if (!reEncodeAll && im.entry.codec === 'jxl') {
-            this.statusEl.textContent = `Reusing ${i + 1}/${this.images.length}: ${im.fileName} (already JXL)`;
+            progressSet(i + 1, total, `Reusing ${i + 1}/${total}: ${im.fileName} (already JXL)`);
             const { buffer, codec } = await this.deps.worker.decryptEntryStored(im.entry.packageId, im.entry.index);
             encoded.push({ name: base, fileName: im.fileName, codec, data: new Uint8Array(buffer) });
             continue;
           }
           // otherwise re-encode the stored entry, exactly like a newly added
           // file in Encrypt Set
-          this.statusEl.textContent = `Decrypting ${i + 1}/${this.images.length}: ${im.fileName}`;
+          progressSet(i + 1, total, `Decrypting ${i + 1}/${total}: ${im.fileName}`);
           ({ buffer: srcRaw } = await this.deps.worker.decryptEntryStored(im.entry.packageId, im.entry.index));
         } else if (mode === 'store') {
           // save in place: store the original file bytes untouched
-          this.statusEl.textContent = `Storing ${i + 1}/${this.images.length}: ${im.fileName} (no conversion)`;
+          progressSet(i + 1, total, `Storing ${i + 1}/${total}: ${im.fileName} (no conversion)`);
           const raw = await im.file!.arrayBuffer();
           encoded.push({ name: base, fileName: im.file!.name, codec: codecFromFileName(im.file!.name), data: new Uint8Array(raw) });
           continue;
@@ -772,7 +793,7 @@ export class EncryptView {
       }
       // thumbnail: chosen image (default first), downscaled to 720p in the worker
       const thumbIm = this.images[Math.min(this.thumbIndex, this.images.length - 1)];
-      this.statusEl.textContent = `Encoding thumbnail (${thumbIm.fileName})…`;
+      progressSet(total, total, `Encoding thumbnail (${thumbIm.fileName})…`);
       let thumbBuf: ArrayBuffer;
       if (thumbIm.entry) {
         const { buffer } = await this.deps.worker.decryptEntryStored(thumbIm.entry.packageId, thumbIm.entry.index);
@@ -782,7 +803,7 @@ export class EncryptView {
         ({ buffer: thumbBuf } = await this.deps.worker.encodeThumbnail(thumbIm.fileName, thumbRaw));
       }
 
-      this.statusEl.textContent = 'Building package…';
+      progressSet(total, total, 'Building package…');
       const { buffer } = await this.deps.worker.buildPackage(encoded, pwBytes, thumbBuf);
       pwBytes.fill(0);
       pwBytes = null;
@@ -803,10 +824,10 @@ export class EncryptView {
     } catch (err) {
       this.statusEl.textContent = `Export failed: ${(err as Error).message}`;
     } finally {
+      progressClose();
       this.busy = false;
       this.cancelRequested = false;
       this.exportBtn.disabled = false;
-      this.cancelBtn.classList.add('hidden');
       if (pwBytes) pwBytes.fill(0);
       }
   }
